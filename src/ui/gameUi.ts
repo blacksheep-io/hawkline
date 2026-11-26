@@ -1,0 +1,1329 @@
+import { AIRCRAFT_SPECS, LIVERIES } from '../aircraft/aircraftConfig';
+import type { AiDifficulty } from '../ai/aiPilot';
+import type { CameraMode } from '../camera/cameraController';
+import { STREAK_CATALOG, type StreakId } from '../combat/combatSystem';
+import type { GameEngine, GameModeId, HudSnapshot, MatchSummary } from '../core/gameEngine';
+import { DEFAULT_KEY_BINDINGS, type KeyBindings } from '../input/inputManager';
+import { isMultiplayerConfigured } from '../networking/multiplayerClient';
+import { fetchLeaderboard, isSupabaseConfigured } from '../networking/supabaseClient';
+import { getPilotRank, PILOT_RANKS, xpNeededForLevel } from '../persistence/saveStore';
+import type { AssistMode } from '../physics/flightPhysics';
+import type { QualityPreset, WeatherPreset } from '../renderer';
+import { PIXEL_ICONS, pixelLogoSvg } from './pixelIcons';
+
+const LOADING_TIPS = [
+  'Fly low through the eastern canyon pass to break an enemy missile lock.',
+  'Watch the converging yellow and red rings — Snap Roll [Q/E] right as they meet to evade!',
+  'A successful timed missile dodge opens a 3-second COUNTER window firing 3 free missiles.',
+  'Keep speed above stall threshold or dive slightly to recover energy.',
+  'You can fly directly under or over the red harbor suspension bridge.',
+  'Hold Boost [Shift] on the carrier deck to charge your catapult take-off.'
+];
+
+type ActiveModal =
+  | 'none'
+  | 'lobby'
+  | 'hangar'
+  | 'profile'
+  | 'settings'
+  | 'controls'
+  | 'intel'
+  | 'pause'
+  | 'results';
+
+export class GameUi {
+  private readonly root: HTMLElement;
+  private readonly engine: GameEngine;
+  private activeModal: ActiveModal = 'none';
+  private selectedLobbyMode: GameModeId = 'dogfight';
+  private roomCodeInput = '';
+  private intelTab: 'keys' | 'pad' | 'touch' = 'keys';
+  private profileTab: 'overview' | 'ranks' | 'history' | 'leaderboard' = 'overview';
+  private rebindTarget: keyof KeyBindings | null = null;
+  private lastResult: MatchSummary | null = null;
+  private tipIndex = 0;
+  private tipTimer = 0;
+
+  // Persistent HUD DOM references for fast zero-rebuild updates
+  private hudBuilt = false;
+  private hudEl!: HTMLElement;
+  private hudScoreEl!: HTMLElement;
+  private hudBannerEl!: HTMLElement;
+  private hudTakeoffWrap!: HTMLElement;
+  private hudTakeoffBlocks: HTMLElement[] = [];
+  private hudWarningEl!: HTMLElement;
+  private hudTutorialEl!: HTMLElement;
+  private hudKillFeedEl!: HTMLElement;
+  private hudBossEl!: HTMLElement;
+  private hudPerfEl!: HTMLElement;
+  private hudSpdEl!: HTMLElement;
+  private hudAltEl!: HTMLElement;
+  private hudHpEl!: HTMLElement;
+  private hudAmmoEl!: HTMLElement;
+  private hudMslEl!: HTMLElement;
+  private hudBoostSegs: HTMLElement[] = [];
+  private hudMobSpd!: HTMLElement;
+  private hudMobAlt!: HTMLElement;
+  private hudMobAmmo!: HTMLElement;
+  private hudMobMslSegs: HTMLElement[] = [];
+  private hudMobHpSegs: HTMLElement[] = [];
+  private hudMobBoostSegs: HTMLElement[] = [];
+  private hudStreakBtns: HTMLElement[] = [];
+  private hudMobStreakBtns: HTMLElement[] = [];
+
+  constructor(root: HTMLElement, engine: GameEngine) {
+    this.root = root;
+    this.engine = engine;
+  }
+
+  private playClick(): void {
+    this.engine.audio.playUiClick();
+  }
+
+  showLoading(): void {
+    this.tipIndex = Math.floor(Math.random() * LOADING_TIPS.length);
+    this.root.innerHTML = `
+      <div id="loading-screen">
+        ${pixelLogoSvg()}
+        <div class="hl-tagline">OWN THE SKIES. BREAK THE FORMATION.</div>
+        <div class="hl-progress-wrap"><div id="ld-bar" class="hl-progress-bar"></div></div>
+        <div id="ld-status" style="font-size:12px;color:#38d9ff">INITIALIZING ENGINE...</div>
+        <div class="hl-tip-box"><b>FLIGHT TIP</b><span id="ld-tip">${LOADING_TIPS[this.tipIndex]}</span></div>
+      </div>
+    `;
+    this.tipTimer = window.setInterval(() => {
+      this.tipIndex = (this.tipIndex + 1) % LOADING_TIPS.length;
+      const tipEl = document.getElementById('ld-tip');
+      if (tipEl) tipEl.textContent = LOADING_TIPS[this.tipIndex];
+    }, 2400);
+  }
+
+  updateLoading(pct: number, status: string): void {
+    const bar = document.getElementById('ld-bar');
+    const st = document.getElementById('ld-status');
+    if (bar) bar.style.width = `${pct}%`;
+    if (st) st.textContent = status;
+  }
+
+  showMainMenu(): void {
+    if (this.tipTimer) {
+      clearInterval(this.tipTimer);
+      this.tipTimer = 0;
+    }
+    this.activeModal = 'none';
+    this.hudBuilt = false;
+    this.renderMainMenu();
+  }
+
+  private renderMainMenu(): void {
+    const p = this.engine.saveStore.profile;
+    const rank = getPilotRank(p.level);
+    const jet = AIRCRAFT_SPECS[p.selectedJet] ?? AIRCRAFT_SPECS[0];
+    const storageNotice = this.engine.saveStore.storageAvailable
+      ? ''
+      : '<span class="hl-badge" style="border-color:#ff7a1f;color:#ff7a1f">MEMORY SAVE (FILE:// STORAGE RESTRICTED)</span>';
+
+    this.root.innerHTML = `
+      <div class="hl-overlay-screen">
+        <div class="hl-topbar">
+          <div class="hl-panel hl-pilot-chip">
+            <span>${p.callsign}</span>
+            <span style="color:#38d9ff">${rank.title}</span>
+            <span>LVL ${p.level}</span>
+            <span class="cr">$${p.credits}</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            ${storageNotice}
+            <button class="hl-btn hud-btn-sm" id="btn-intel-main">CONTROLS INTEL</button>
+          </div>
+        </div>
+
+        <div class="hl-center-hero">
+          ${pixelLogoSvg()}
+          <div class="hl-tagline">OWN THE SKIES. BREAK THE FORMATION.</div>
+          <div style="font-size:11px;color:#9cb2c4">ACTIVE AIRFRAME: <b style="color:#ffd23f">${jet.name}</b> · ${jet.role}</div>
+        </div>
+
+        <div class="hl-menu-stack">
+          <button class="hl-btn hl-btn-primary" id="btn-play">SORTIE LOBBY / PLAY</button>
+          <div class="hl-row">
+            <button class="hl-btn" id="btn-practice">QUICK PRACTICE</button>
+            <button class="hl-btn" id="btn-tutorial">TUTORIAL</button>
+          </div>
+          <div class="hl-row">
+            <button class="hl-btn" id="btn-hangar">3D HANGAR</button>
+            <button class="hl-btn" id="btn-profile">PILOT & RANKS</button>
+          </div>
+          <button class="hl-btn" id="btn-settings">SETTINGS & CONTROLS</button>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-play', () => this.openModal('lobby'));
+    this.bind('btn-practice', () => this.launchMode('practice'));
+    this.bind('btn-tutorial', () => this.launchMode('tutorial'));
+    this.bind('btn-hangar', () => {
+      this.engine.enterHangar();
+      this.openModal('hangar');
+    });
+    this.bind('btn-profile', () => this.openModal('profile'));
+    this.bind('btn-settings', () => this.openModal('settings'));
+    this.bind('btn-intel-main', () => this.openModal('intel'));
+  }
+
+  private bind(id: string, fn: () => void): void {
+    const el = document.getElementById(id);
+    if (el) {
+      el.onclick = () => {
+        this.playClick();
+        fn();
+      };
+    }
+  }
+
+  private openModal(modal: ActiveModal): void {
+    this.activeModal = modal;
+    if (modal === 'lobby') this.renderLobbyModal();
+    else if (modal === 'hangar') this.renderHangarModal();
+    else if (modal === 'profile') this.renderProfileModal();
+    else if (modal === 'settings') this.renderSettingsModal();
+    else if (modal === 'controls') this.renderControlsModal();
+    else if (modal === 'intel') this.renderIntelModal(this.engine.screen === 'paused');
+    else if (modal === 'pause') this.renderPauseModal();
+    else if (modal === 'results') this.renderResultsModal();
+  }
+
+  private launchMode(mode: GameModeId, roomCode = ''): void {
+    this.activeModal = 'none';
+    this.buildHudDom();
+    this.engine.startMatch(mode, roomCode);
+  }
+
+  private renderLobbyModal(): void {
+    const p = this.engine.saveStore.profile;
+    const mpConfigured = isMultiplayerConfigured();
+    const modes: Array<{
+      id: GameModeId;
+      title: string;
+      badge: string;
+      desc: string;
+      brief: string;
+    }> = [
+      {
+        id: 'dogfight',
+        title: '8v8 TEAM DOGFIGHT',
+        badge: mpConfigured ? 'ONLINE / AI' : 'OFFLINE AI SKIRMISH',
+        desc: 'Two teams · 75 kills · 5:00 timer',
+        brief: 'Launch from CVN-07 HAWKLINE with 7 allied wingmen against 8 hostile Crimson jets. First squadron to 75 eliminations or highest score at 0:00 wins.'
+      },
+      {
+        id: 'raid',
+        title: 'RAID: AEGIS CITADEL',
+        badge: 'BOSS ENCOUNTER · 3 LIVES',
+        desc: 'Destroy turrets & Reactor Core',
+        brief: 'Assault the armored twin-hull Dreadnought in the northern bay. Neutralize outer AA/SAM turrets (Phase 1) to expose the Reactor Core (Phase 2). 3 lives.'
+      },
+      {
+        id: 'survival',
+        title: 'SURVIVAL WAVES',
+        badge: '5 ESCALATING WAVES',
+        desc: 'Endurance defense · 3 lives',
+        brief: 'Hold the harbor airspace against 5 increasingly aggressive AI squadrons. Hull partially repairs between waves.'
+      },
+      {
+        id: 'practice',
+        title: 'PRACTICE SKIRMISH',
+        badge: '1v4 COMBAT SANDBOX',
+        desc: 'Low-pressure gunnery & lock training',
+        brief: 'Sharpen your cannon lead, missile locks, and timed snap-roll evasion against 4 practice targets.'
+      },
+      {
+        id: 'freeflight',
+        title: 'FREE FLIGHT',
+        badge: 'UNARMED EXPLORATION',
+        desc: 'Tour canyons, bridge & harbor',
+        brief: 'Airborne launch over the archipelago with zero combat pressure. Fly under the suspension bridge or carve through the eastern canyon.'
+      },
+      {
+        id: 'tutorial',
+        title: 'INTERACTIVE TUTORIAL',
+        badge: '9 GUIDED STEPS',
+        desc: 'Carrier take-off to counter-salvo',
+        brief: 'Guided flight school covering catapult launch, banking, afterburners, camera views, cannons, missiles, timed dodge rings, and kill-streaks.'
+      }
+    ];
+    const current = modes.find((m) => m.id === this.selectedLobbyMode) ?? modes[0];
+    const weathers: Array<{ id: WeatherPreset; label: string }> = [
+      { id: 0, label: 'DAYLIGHT' },
+      { id: 1, label: 'AMBER DUSK' },
+      { id: 2, label: 'STORM FRONT' }
+    ];
+    const diffs: AiDifficulty[] = ['recruit', 'veteran', 'ace'];
+
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal">
+          <div class="hl-topbar">
+            <div>
+              <div style="font-size:18px;color:#ffd23f">SORTIE BRIEFING & MODE SELECT</div>
+              <div style="font-size:11px;color:#9cb2c4">DAILY MISSION: ${p.dailyMission.description} (${p.dailyMission.progress}/${p.dailyMission.target})</div>
+            </div>
+            <button class="hl-btn hud-btn-sm" id="btn-back-main">BACK</button>
+          </div>
+
+          <div class="hl-mode-grid">
+            ${modes
+              .map(
+                (m) => `
+              <button class="hl-btn hl-mode-card ${m.id === this.selectedLobbyMode ? 'hl-btn-active' : ''}" data-mode="${m.id}">
+                <span class="hl-badge">${m.badge}</span>
+                <b>${m.title}</b>
+                <small>${m.desc}</small>
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+
+          <div class="hl-panel" style="padding:10px;font-size:12px;line-height:1.45">
+            <div style="color:#38d9ff;margin-bottom:4px">MISSION BRIEFING — ${current.title}</div>
+            <div>${current.brief}</div>
+          </div>
+
+          <div class="hl-row" style="flex-wrap:wrap">
+            <div style="flex:1;min-width:210px">
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">WEATHER / LIGHTING</div>
+              <div class="hl-row">
+                ${weathers
+                  .map(
+                    (w) => `<button class="hl-btn hud-btn-sm ${p.settings.weather === w.id ? 'hl-btn-active' : ''}" data-w="${w.id}">${w.label}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <div style="flex:1;min-width:210px">
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">AI PILOT SKILL</div>
+              <div class="hl-row">
+                ${diffs
+                  .map(
+                    (d) => `<button class="hl-btn hud-btn-sm ${p.settings.difficulty === d ? 'hl-btn-active' : ''}" data-diff="${d}">${d.toUpperCase()}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+          </div>
+
+          ${
+            mpConfigured
+              ? `<div class="hl-row" style="align-items:center">
+                  <input id="inp-room" placeholder="OPTIONAL ROOM CODE" value="${this.roomCodeInput}" style="padding:9px;background:#07131e;color:#fff;border:2px solid #3b6f84;font-family:inherit" />
+                  <span class="hl-badge">WS SERVER CONFIGURED</span>
+                </div>`
+              : `<div style="font-size:11px;color:#9cb2c4">ONLINE MULTIPLAYER: <span style="color:#ff9a1f">OFFLINE STANDALONE EDITION</span> (Start <code>npm run server</code> & set <code>VITE_MULTIPLAYER_WS_URL</code> for live PvP rooms)</div>`
+          }
+
+          <button class="hl-btn hl-btn-primary" id="btn-launch-sortie">LAUNCH FROM CARRIER DECK</button>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-back-main', () => this.showMainMenu());
+    this.root.querySelectorAll<HTMLElement>('[data-mode]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        this.selectedLobbyMode = el.dataset.mode as GameModeId;
+        this.renderLobbyModal();
+      };
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-w]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        p.settings.weather = Number(el.dataset.w) as WeatherPreset;
+        this.engine.saveStore.save();
+        this.engine.applySettingsFromProfile();
+        this.renderLobbyModal();
+      };
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-diff]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        p.settings.difficulty = el.dataset.diff as AiDifficulty;
+        this.engine.saveStore.save();
+        this.renderLobbyModal();
+      };
+    });
+    this.bind('btn-launch-sortie', () => {
+      const inp = document.getElementById('inp-room') as HTMLInputElement | null;
+      if (inp) this.roomCodeInput = inp.value.trim().toUpperCase();
+      this.launchMode(this.selectedLobbyMode, this.roomCodeInput);
+    });
+  }
+
+  private renderHangarModal(): void {
+    const p = this.engine.saveStore.profile;
+    const spec = AIRCRAFT_SPECS[p.selectedJet] ?? AIRCRAFT_SPECS[0];
+    const owned = p.ownedJets[spec.index];
+    const curLiv = p.liveries[spec.index] ?? 0;
+
+    const statBar = (label: string, val: number) => `
+      <div class="hl-stat-row">
+        <span>${label}</span>
+        <div class="hl-bar-track"><div class="hl-bar-fill" style="width:${val}%"></div></div>
+        <span style="width:28px;text-align:right">${val}</span>
+      </div>
+    `;
+
+    const allStreaks: StreakId[] = ['shield', 'drone', 'repair', 'jammer'];
+
+    this.root.innerHTML = `
+      <div class="hl-overlay-screen" style="background:linear-gradient(180deg, rgba(6,16,26,0.75) 0%, rgba(6,16,26,0) 45%, rgba(6,16,26,0.92) 100%)">
+        <div class="hl-topbar">
+          <div class="hl-panel hl-pilot-chip">
+            <span>3D HANGAR DECK</span>
+            <span style="color:#ffd23f">CREDITS $${p.credits}</span>
+            <span>LVL ${p.level}</span>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="hl-btn hud-btn-sm" id="btn-rot-l">ROTATE &lt;</button>
+            <button class="hl-btn hud-btn-sm" id="btn-rot-r">ROTATE &gt;</button>
+            <button class="hl-btn hud-btn-sm" id="btn-hangar-back">DONE</button>
+          </div>
+        </div>
+
+        <div class="hl-panel hl-hangar-layout">
+          <div style="display:flex;flex-direction:column;gap:8px">
+            <div class="hl-row">
+              ${AIRCRAFT_SPECS.map((a) => {
+                const isSel = a.index === p.selectedJet;
+                const isOwned = p.ownedJets[a.index];
+                return `<button class="hl-btn hud-btn-sm ${isSel ? 'hl-btn-active' : ''}" data-jet="${a.index}">
+                  ${a.name}<br><small>${isOwned ? (isSel ? 'EQUIPPED' : 'OWNED') : `$${a.unlockCost} · LVL ${a.unlockLevel}`}</small>
+                </button>`;
+              }).join('')}
+            </div>
+
+            <div style="font-size:15px;color:#ffd23f">${spec.name} <small style="color:#38d9ff;font-size:11px">— ${spec.role}</small></div>
+            <div style="font-size:11px;color:#9cb2c4;line-height:1.4">${spec.description}</div>
+
+            ${statBar('TOP SPEED', spec.uiStats.speed)}
+            ${statBar('ACCELERATION', spec.uiStats.acceleration)}
+            ${statBar('MANEUVERABILITY', spec.uiStats.maneuverability)}
+            ${statBar('DURABILITY', spec.uiStats.durability)}
+            ${statBar('FIREPOWER', spec.uiStats.firepower)}
+
+            <div style="font-size:11px;color:#9cb2c4">LIVERY PAINT</div>
+            <div class="hl-row">
+              ${LIVERIES.map(
+                (lv, i) => `<button class="hl-btn hud-btn-sm ${curLiv === i ? 'hl-btn-active' : ''}" data-liv="${i}">${lv.name.split(' ')[0]}</button>`
+              ).join('')}
+            </div>
+          </div>
+
+          <div style="display:flex;flex-direction:column;justify-content:space-between;gap:10px">
+            <div>
+              <div style="font-size:12px;color:#38d9ff;margin-bottom:6px">KILL-STREAK ABILITY LOADOUT</div>
+              ${([0, 1] as const)
+                .map(
+                  (slot) => `
+                <div style="margin-bottom:8px">
+                  <div style="font-size:11px;color:#9cb2c4;margin-bottom:3px">SLOT ${slot + 1} (KEY [${slot + 1}])</div>
+                  <div class="hl-row">
+                    ${allStreaks
+                      .map((sid) => {
+                        const active = p.streakSlots[slot] === sid;
+                        return `<button class="hl-btn hud-btn-sm ${active ? 'hl-btn-active' : ''}" data-slot="${slot}" data-sid="${sid}">${STREAK_CATALOG[sid].name.split(' ')[0]}</button>`;
+                      })
+                      .join('')}
+                  </div>
+                </div>
+              `
+                )
+                .join('')}
+              <div class="hl-panel" style="padding:8px;font-size:11px;color:#9cb2c4">
+                <div><b>SLOT 1:</b> ${STREAK_CATALOG[p.streakSlots[0]].name} (${STREAK_CATALOG[p.streakSlots[0]].costKills} kills) — ${STREAK_CATALOG[p.streakSlots[0]].shortDesc}</div>
+                <div style="margin-top:4px"><b>SLOT 2:</b> ${STREAK_CATALOG[p.streakSlots[1]].name} (${STREAK_CATALOG[p.streakSlots[1]].costKills} kills) — ${STREAK_CATALOG[p.streakSlots[1]].shortDesc}</div>
+              </div>
+            </div>
+
+            ${
+              owned
+                ? `<button class="hl-btn hl-btn-primary" id="btn-hangar-fly">DEPLOY ${spec.name}</button>`
+                : `<button class="hl-btn hl-btn-primary" id="btn-buy-jet">UNLOCK ${spec.name} ($${spec.unlockCost} · REQ LVL ${spec.unlockLevel})</button>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-rot-l', () => {
+      this.engine.hangarOrbitAngle -= 0.6;
+    });
+    this.bind('btn-rot-r', () => {
+      this.engine.hangarOrbitAngle += 0.6;
+    });
+    this.bind('btn-hangar-back', () => {
+      this.engine.startMenuAttract();
+      this.showMainMenu();
+    });
+    this.bind('btn-hangar-fly', () => this.openModal('lobby'));
+
+    this.root.querySelectorAll<HTMLElement>('[data-jet]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        const idx = Number(el.dataset.jet);
+        if (p.ownedJets[idx]) {
+          p.selectedJet = idx;
+          this.engine.saveStore.save();
+          this.engine.refreshHangarPreview();
+        } else {
+          // Temporarily preview locked jet in 3D hangar
+          this.engine.player.spec = AIRCRAFT_SPECS[idx] ?? AIRCRAFT_SPECS[0];
+          p.selectedJet = idx;
+        }
+        this.renderHangarModal();
+      };
+    });
+
+    this.root.querySelectorAll<HTMLElement>('[data-liv]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        p.liveries[p.selectedJet] = Number(el.dataset.liv);
+        this.engine.saveStore.save();
+        this.engine.refreshHangarPreview();
+        this.renderHangarModal();
+      };
+    });
+
+    this.root.querySelectorAll<HTMLElement>('[data-slot]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        const slot = Number(el.dataset.slot) as 0 | 1;
+        const sid = el.dataset.sid as StreakId;
+        p.streakSlots[slot] = sid;
+        this.engine.saveStore.save();
+        this.renderHangarModal();
+      };
+    });
+
+    const buyBtn = document.getElementById('btn-buy-jet');
+    if (buyBtn) {
+      buyBtn.onclick = () => {
+        this.playClick();
+        if (p.level >= spec.unlockLevel && p.credits >= spec.unlockCost) {
+          p.credits -= spec.unlockCost;
+          p.ownedJets[spec.index] = true;
+          p.selectedJet = spec.index;
+          this.engine.saveStore.save();
+          this.engine.refreshHangarPreview();
+          this.renderHangarModal();
+        } else {
+          buyBtn.textContent = `NEED LVL ${spec.unlockLevel} & $${spec.unlockCost}`;
+        }
+      };
+    }
+
+    // Ensure if player navigated out without owning previewed jet, revert to owned jet
+    if (!p.ownedJets[p.selectedJet]) {
+      const doneBtn = document.getElementById('btn-hangar-back');
+      if (doneBtn) {
+        doneBtn.onclick = () => {
+          this.playClick();
+          p.selectedJet = p.ownedJets.findIndex(Boolean);
+          if (p.selectedJet < 0) p.selectedJet = 0;
+          this.engine.startMenuAttract();
+          this.showMainMenu();
+        };
+      }
+    }
+  }
+
+  private renderProfileModal(): void {
+    const p = this.engine.saveStore.profile;
+    const rank = getPilotRank(p.level);
+    const nextXp = xpNeededForLevel(p.level);
+
+    let bodyHtml = '';
+    if (this.profileTab === 'overview') {
+      bodyHtml = `
+        <div class="hl-row" style="align-items:center">
+          <input id="inp-callsign" value="${p.callsign}" maxlength="12" style="padding:8px;background:#07131e;color:#fff;border:2px solid #3b6f84;font-family:inherit" />
+          <button class="hl-btn hud-btn-sm" id="btn-save-cs">UPDATE CALLSIGN</button>
+        </div>
+        <div class="hl-panel" style="padding:10px;font-size:12px;line-height:1.6">
+          <div>RANK: <b style="color:#38d9ff">${rank.title}</b> (LEVEL ${p.level})</div>
+          <div>XP PROGRESS: ${p.xp} / ${nextXp} · CREDITS: <b style="color:#ffd23f">$${p.credits}</b> · MEDAL SP: ${p.sp}</div>
+          <div>CAREER: ${p.stats.matches} SORTIES · ${p.stats.wins} WINS · ${p.stats.kills} KILLS · ${p.stats.dodges} MISSILE DODGES · ${p.stats.raidClears} RAID CLEARS</div>
+        </div>
+        <div class="hl-panel" style="padding:10px;font-size:12px">
+          <div style="color:#ff7a1f;margin-bottom:4px">DAILY MISSION (${p.dailyMission.claimed ? 'COMPLETED' : 'ACTIVE'})</div>
+          <div>${p.dailyMission.description}: <b>${p.dailyMission.progress} / ${p.dailyMission.target}</b> (+${p.dailyMission.rewardXp} XP, +$${p.dailyMission.rewardCredits})</div>
+        </div>
+        <div class="hl-panel" style="padding:10px;font-size:12px">
+          <div style="color:#38d9ff;margin-bottom:4px">ACHIEVEMENTS UNLOCKED (${p.achievements.length}/5)</div>
+          <div>${p.achievements.length > 0 ? p.achievements.join(' · ') : 'Fly combat sorties to unlock pilot commendations.'}</div>
+        </div>
+      `;
+    } else if (this.profileTab === 'ranks') {
+      bodyHtml = `
+        <table class="hl-table">
+          <thead><tr><th>RANK TITLE</th><th>MIN LEVEL</th><th>STATUS</th></tr></thead>
+          <tbody>
+            ${PILOT_RANKS.map(
+              (r) => `<tr><td>${r.title}</td><td>LVL ${r.minLevel}</td><td>${p.level >= r.minLevel ? '<span style="color:#3ddc84">EARNED</span>' : 'LOCKED'}</td></tr>`
+            ).join('')}
+          </tbody>
+        </table>
+      `;
+    } else if (this.profileTab === 'history') {
+      bodyHtml =
+        p.history.length === 0
+          ? `<div style="font-size:12px;color:#9cb2c4">No sorties recorded yet.</div>`
+          : `<table class="hl-table">
+              <thead><tr><th>TIME</th><th>MODE</th><th>JET</th><th>K/D</th><th>RESULT</th><th>REWARD</th></tr></thead>
+              <tbody>
+                ${p.history
+                  .map(
+                    (h) => `<tr><td>${h.timestamp}</td><td>${h.mode}</td><td>${h.aircraft}</td><td>${h.kills}/${h.deaths}</td><td style="color:${h.won ? '#3ddc84' : '#ff493b'}">${h.won ? 'WIN' : 'LOSS'}</td><td>+${h.xpEarned}XP $${h.creditsEarned}</td></tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>`;
+    } else {
+      bodyHtml = `<div id="lb-content" style="font-size:12px;color:#9cb2c4">${
+        isSupabaseConfigured()
+          ? 'Loading global leaderboard...'
+          : 'Global leaderboards require Supabase configuration (.env VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY). Local progression works offline.'
+      }</div>`;
+    }
+
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal">
+          <div class="hl-topbar">
+            <div style="font-size:18px;color:#ffd23f">PILOT RECORD & PROGRESSION</div>
+            <button class="hl-btn hud-btn-sm" id="btn-prof-close">BACK</button>
+          </div>
+          <div class="hl-row">
+            ${(['overview', 'ranks', 'history', 'leaderboard'] as const)
+              .map(
+                (t) => `<button class="hl-btn hud-btn-sm ${this.profileTab === t ? 'hl-btn-active' : ''}" data-ptab="${t}">${t.toUpperCase()}</button>`
+              )
+              .join('')}
+          </div>
+          ${bodyHtml}
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-prof-close', () => this.showMainMenu());
+    this.root.querySelectorAll<HTMLElement>('[data-ptab]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        this.profileTab = el.dataset.ptab as typeof this.profileTab;
+        this.renderProfileModal();
+      };
+    });
+
+    const saveCs = document.getElementById('btn-save-cs');
+    if (saveCs) {
+      saveCs.onclick = () => {
+        this.playClick();
+        const inp = document.getElementById('inp-callsign') as HTMLInputElement | null;
+        if (inp) {
+          p.callsign = inp.value.trim().toUpperCase().replace(/[^A-Z0-9\-_]/g, '').slice(0, 12) || 'HAWK-01';
+          this.engine.saveStore.save();
+          this.renderProfileModal();
+        }
+      };
+    }
+
+    if (this.profileTab === 'leaderboard' && isSupabaseConfigured()) {
+      void fetchLeaderboard().then((res) => {
+        const box = document.getElementById('lb-content');
+        if (!box) return;
+        if (!res.ok || res.entries.length === 0) {
+          box.textContent = 'No cloud leaderboard entries yet or Supabase unavailable.';
+          return;
+        }
+        box.innerHTML = `<table class="hl-table">
+          <thead><tr><th>#</th><th>CALLSIGN</th><th>LVL</th><th>KILLS</th><th>WINS</th></tr></thead>
+          <tbody>
+            ${res.entries
+              .map(
+                (e, i) => `<tr><td>${i + 1}</td><td>${e.callsign}</td><td>${e.level}</td><td>${e.kills}</td><td>${e.wins}</td></tr>`
+              )
+              .join('')}
+          </tbody>
+        </table>`;
+      });
+    }
+  }
+
+  private renderSettingsModal(): void {
+    const s = this.engine.saveStore.profile.settings;
+    const volRow = (label: string, key: 'masterVol' | 'musicVol' | 'sfxVol', val: number) => {
+      const lit = Math.round(val * 10);
+      return `
+        <div style="display:flex;align-items:center;gap:8px">
+          <span style="width:92px;font-size:12px">${label}</span>
+          <button class="hl-btn hud-btn-sm" data-vol="${key}" data-dir="-1">-</button>
+          <div class="hl-volume-ticks">${Array.from({ length: 10 }, (_, i) => `<span class="${i < lit ? 'lit' : ''}"></span>`).join('')}</div>
+          <button class="hl-btn hud-btn-sm" data-vol="${key}" data-dir="1">+</button>
+        </div>
+      `;
+    };
+
+    const inGame = this.engine.screen === 'paused';
+
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal">
+          <div class="hl-topbar">
+            <div style="font-size:18px;color:#ffd23f">SYSTEM SETTINGS</div>
+            <button class="hl-btn hud-btn-sm" id="btn-set-done">DONE</button>
+          </div>
+
+          <div style="font-size:11px;color:#9cb2c4">FLIGHT ASSISTANCE</div>
+          <div class="hl-row">
+            ${(['auto', 'expert', 'easy'] as AssistMode[])
+              .map(
+                (m) => `<button class="hl-btn hud-btn-sm ${s.assistMode === m ? 'hl-btn-active' : ''}" data-assist="${m}">${m.toUpperCase()}</button>`
+              )
+              .join('')}
+          </div>
+
+          <div class="hl-row">
+            <div style="flex:1">
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">PUSH UP</div>
+              <div class="hl-row">
+                <button class="hl-btn hud-btn-sm ${s.invertY ? 'hl-btn-active' : ''}" id="btn-inv-dive">DIVE</button>
+                <button class="hl-btn hud-btn-sm ${!s.invertY ? 'hl-btn-active' : ''}" id="btn-inv-climb">CLIMB</button>
+              </div>
+            </div>
+            <div style="flex:1">
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">START CAMERA</div>
+              <div class="hl-row">
+                ${(['behind', 'above', 'cockpit'] as CameraMode[])
+                  .map(
+                    (v) => `<button class="hl-btn hud-btn-sm ${s.startView === v ? 'hl-btn-active' : ''}" data-view="${v}">${v.toUpperCase()}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+          </div>
+
+          <div class="hl-row">
+            <div style="flex:1">
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">RETRO RENDER QUALITY</div>
+              <div class="hl-row">
+                ${(['auto', 'high', 'low'] as QualityPreset[])
+                  .map(
+                    (q) => `<button class="hl-btn hud-btn-sm ${s.quality === q ? 'hl-btn-active' : ''}" data-qual="${q}">${q.toUpperCase()}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+            <div style="flex:1">
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">INPUT & CONTROLS</div>
+              <div class="hl-row">
+                <button class="hl-btn hud-btn-sm ${s.mouseFlight ? 'hl-btn-active' : ''}" id="btn-mouse-flt">MOUSE STEER: ${s.mouseFlight ? 'ON' : 'OFF'}</button>
+                <button class="hl-btn hud-btn-sm" id="btn-edit-keys">EDIT KEYS</button>
+              </div>
+            </div>
+          </div>
+
+          ${volRow('MASTER', 'masterVol', s.masterVol)}
+          ${volRow('MUSIC', 'musicVol', s.musicVol)}
+          ${volRow('EFFECTS', 'sfxVol', s.sfxVol)}
+
+          <div class="hl-row">
+            <button class="hl-btn hud-btn-sm ${s.muted ? 'hl-btn-active' : ''}" id="btn-mute-all">${s.muted ? 'UNMUTE AUDIO' : 'MUTE ALL'}</button>
+            <button class="hl-btn hud-btn-sm ${this.engine.showPerfOverlay ? 'hl-btn-active' : ''}" id="btn-perf-tog">PERF TELEMETRY: ${this.engine.showPerfOverlay ? 'ON' : 'OFF'}</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-set-done', () => {
+      if (inGame) this.openModal('pause');
+      else this.showMainMenu();
+    });
+    this.bind('btn-edit-keys', () => this.openModal('controls'));
+    this.bind('btn-inv-dive', () => {
+      s.invertY = true;
+      this.commitSettings();
+      this.renderSettingsModal();
+    });
+    this.bind('btn-inv-climb', () => {
+      s.invertY = false;
+      this.commitSettings();
+      this.renderSettingsModal();
+    });
+    this.bind('btn-mouse-flt', () => {
+      s.mouseFlight = !s.mouseFlight;
+      this.commitSettings();
+      this.renderSettingsModal();
+    });
+    this.bind('btn-mute-all', () => {
+      s.muted = !s.muted;
+      this.commitSettings();
+      this.renderSettingsModal();
+    });
+    this.bind('btn-perf-tog', () => {
+      this.engine.showPerfOverlay = !this.engine.showPerfOverlay;
+      this.renderSettingsModal();
+    });
+
+    this.root.querySelectorAll<HTMLElement>('[data-assist]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        s.assistMode = el.dataset.assist as AssistMode;
+        this.commitSettings();
+        this.renderSettingsModal();
+      };
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-view]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        s.startView = el.dataset.view as CameraMode;
+        this.commitSettings();
+        this.renderSettingsModal();
+      };
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-qual]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        s.quality = el.dataset.qual as QualityPreset;
+        this.commitSettings();
+        this.renderSettingsModal();
+      };
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-vol]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        const key = el.dataset.vol as 'masterVol' | 'musicVol' | 'sfxVol';
+        const dir = Number(el.dataset.dir);
+        s[key] = Math.max(0, Math.min(1, Math.round((s[key] + dir * 0.1) * 10) / 10));
+        this.commitSettings();
+        this.renderSettingsModal();
+      };
+    });
+  }
+
+  private commitSettings(): void {
+    this.engine.saveStore.save();
+    this.engine.applySettingsFromProfile();
+  }
+
+  private renderControlsModal(): void {
+    const s = this.engine.saveStore.profile.settings;
+    const rows: Array<{ k: keyof KeyBindings; label: string }> = [
+      { k: 'up', label: 'CLIMB / PITCH UP' },
+      { k: 'down', label: 'DIVE / PITCH DOWN' },
+      { k: 'left', label: 'TURN LEFT' },
+      { k: 'right', label: 'TURN RIGHT' },
+      { k: 'cannon', label: 'FIRE CANNON' },
+      { k: 'missile', label: 'FIRE MISSILE' },
+      { k: 'boost', label: 'AFTERBURNER / TAKE OFF' },
+      { k: 'roll', label: 'SNAP ROLL / EVADE' },
+      { k: 'camera', label: 'SWITCH CAMERA' },
+      { k: 'target', label: 'CYCLE TARGET' },
+      { k: 'eject', label: 'EJECT PILOT' },
+      { k: 'streak1', label: 'KILL-STREAK SLOT 1' },
+      { k: 'streak2', label: 'KILL-STREAK SLOT 2' }
+    ];
+
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal">
+          <div class="hl-topbar">
+            <div style="font-size:18px;color:#ffd23f">CONTROLS & KEYBIND EDITOR</div>
+            <div style="display:flex;gap:8px">
+              <button class="hl-btn hud-btn-sm" id="btn-reset-binds">RESET DEFAULTS</button>
+              <button class="hl-btn hud-btn-sm" id="btn-binds-done">BACK</button>
+            </div>
+          </div>
+
+          <div style="font-size:11px;color:#38d9ff">
+            ${this.rebindTarget ? `PRESS ANY KEY TO BIND [${this.rebindTarget.toUpperCase()}]...` : 'CLICK ANY ACTION KEY TO REBIND (ARROW KEYS ALWAYS WORK AS SECONDARY FLIGHT STEERING).'}
+          </div>
+
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:6px">
+            ${rows
+              .map(
+                (r) => `
+              <button class="hl-btn hud-btn-sm ${this.rebindTarget === r.k ? 'hl-btn-active' : ''}" data-bind="${r.k}" style="display:flex;justify-content:space-between">
+                <span>${r.label}</span>
+                <span style="color:#ffd23f">${s.bindings[r.k]}</span>
+              </button>
+            `
+              )
+              .join('')}
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-binds-done', () => {
+      this.rebindTarget = null;
+      this.openModal('settings');
+    });
+    this.bind('btn-reset-binds', () => {
+      s.bindings = { ...DEFAULT_KEY_BINDINGS };
+      this.rebindTarget = null;
+      this.commitSettings();
+      this.renderControlsModal();
+    });
+
+    this.root.querySelectorAll<HTMLElement>('[data-bind]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        this.rebindTarget = el.dataset.bind as keyof KeyBindings;
+        this.renderControlsModal();
+        const capture = (ev: KeyboardEvent) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (ev.code !== 'Escape' && this.rebindTarget) {
+            s.bindings[this.rebindTarget] = ev.code;
+            this.commitSettings();
+          }
+          this.rebindTarget = null;
+          window.removeEventListener('keydown', capture, true);
+          this.renderControlsModal();
+        };
+        window.addEventListener('keydown', capture, true);
+      };
+    });
+  }
+
+  private renderIntelModal(fromPause: boolean): void {
+    const b = this.engine.saveStore.profile.settings.bindings;
+    let listHtml = '';
+    if (this.intelTab === 'keys') {
+      listHtml = `
+        <table class="hl-table">
+          <tbody>
+            <tr><td>STEER / PITCH</td><td>${b.up}/${b.down}/${b.left}/${b.right} or Arrow Keys</td></tr>
+            <tr><td>AFTERBURNER / TAKE OFF</td><td>${b.boost} or B (Hold on carrier deck)</td></tr>
+            <tr><td>CANNON (300 RDS)</td><td>${b.cannon} (Depleted = 5s reload)</td></tr>
+            <tr><td>LOCK & MISSILE</td><td>Keep enemy ahead until red LOCK, press ${b.missile}</td></tr>
+            <tr><td>TIMED MISSILE DODGE</td><td>Press ${b.roll} or E as yellow & red rings meet</td></tr>
+            <tr><td>COUNTER SALVO</td><td>Fire Missile right after dodge = FREE 3x salvo!</td></tr>
+            <tr><td>BACKFLIP / FRONTFLIP</td><td>Hold full climb, or hold full dive above 125m</td></tr>
+            <tr><td>CAMERA / TARGET / EJECT</td><td>${b.camera} (View) · ${b.target} (Cycle) · ${b.eject} (Eject)</td></tr>
+            <tr><td>KILL STREAKS</td><td>${b.streak1} / ${b.streak2} when slot says READY</td></tr>
+          </tbody>
+        </table>
+      `;
+    } else if (this.intelTab === 'pad') {
+      listHtml = `
+        <table class="hl-table">
+          <tbody>
+            <tr><td>FLIGHT STEERING</td><td>Left Stick</td></tr>
+            <tr><td>CANNON / MISSILE</td><td>Right Trigger / A (Gun) · RB / X (Missile)</td></tr>
+            <tr><td>BOOST / SNAP ROLL</td><td>Left Trigger / B (Boost) · LB (Snap Roll)</td></tr>
+            <tr><td>CAMERA / TARGET / PAUSE</td><td>Y (Camera) · D-Pad Up (Target) · Start (Pause)</td></tr>
+          </tbody>
+        </table>
+      `;
+    } else {
+      listHtml = `
+        <table class="hl-table">
+          <tbody>
+            <tr><td>STEER & CLIMB</td><td>Drag left/right/up/down anywhere on sky/ocean</td></tr>
+            <tr><td>MULTI-TOUCH COMBAT</td><td>Steer with left thumb while holding Gun, Boost, or Missile with right thumb</td></tr>
+            <tr><td>SNAP ROLL / EVADE</td><td>Tap Roll button or tap upper sky when missile rings meet</td></tr>
+            <tr><td>CAMERA / STREAKS</td><td>Tap Eye icon (bottom left) · Tap orange ability icons (left edge)</td></tr>
+          </tbody>
+        </table>
+      `;
+    }
+
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal">
+          <div class="hl-topbar">
+            <div style="font-size:18px;color:#ffd23f">PILOT FLIGHT MANUAL & INTEL</div>
+            <button class="hl-btn hud-btn-sm" id="btn-intel-close">CLOSE</button>
+          </div>
+          <div class="hl-row">
+            <button class="hl-btn hud-btn-sm ${this.intelTab === 'keys' ? 'hl-btn-active' : ''}" data-itab="keys">MOUSE + KEYS</button>
+            <button class="hl-btn hud-btn-sm ${this.intelTab === 'pad' ? 'hl-btn-active' : ''}" data-itab="pad">CONTROLLER</button>
+            <button class="hl-btn hud-btn-sm ${this.intelTab === 'touch' ? 'hl-btn-active' : ''}" data-itab="touch">TOUCH</button>
+          </div>
+          ${listHtml}
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-intel-close', () => {
+      if (fromPause) this.openModal('pause');
+      else this.showMainMenu();
+    });
+    this.root.querySelectorAll<HTMLElement>('[data-itab]').forEach((el) => {
+      el.onclick = () => {
+        this.playClick();
+        this.intelTab = el.dataset.itab as typeof this.intelTab;
+        this.renderIntelModal(fromPause);
+      };
+    });
+  }
+
+  private renderPauseModal(): void {
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal" style="max-width:440px">
+          <div style="font-size:20px;color:#ffd23f;text-align:center">SORTIE PAUSED</div>
+          <button class="hl-btn hl-btn-primary" id="btn-resume">RESUME FLIGHT</button>
+          <button class="hl-btn" id="btn-p-intel">CONTROLS INTEL</button>
+          <button class="hl-btn" id="btn-p-settings">SETTINGS</button>
+          <button class="hl-btn" id="btn-p-restart">RESTART SORTIE</button>
+          <button class="hl-btn" id="btn-p-eject">EJECT PILOT</button>
+          <button class="hl-btn" id="btn-p-quit" style="border-color:#ff493b;color:#ff8a80">ABORT TO MAIN MENU</button>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-resume', () => {
+      this.activeModal = 'none';
+      this.engine.togglePause();
+      this.buildHudDom();
+    });
+    this.bind('btn-p-intel', () => this.openModal('intel'));
+    this.bind('btn-p-settings', () => this.openModal('settings'));
+    this.bind('btn-p-restart', () => this.launchMode(this.engine.modeId));
+    this.bind('btn-p-eject', () => {
+      this.activeModal = 'none';
+      this.engine.togglePause();
+      this.buildHudDom();
+      this.engine.input.triggerEject();
+    });
+    this.bind('btn-p-quit', () => {
+      this.engine.startMenuAttract();
+      this.showMainMenu();
+    });
+  }
+
+  showResults(summary: MatchSummary): void {
+    this.lastResult = summary;
+    this.hudBuilt = false;
+    this.openModal('results');
+  }
+
+  private renderResultsModal(): void {
+    const r = this.lastResult;
+    if (!r) return;
+    const p = this.engine.saveStore.profile;
+
+    this.root.innerHTML = `
+      <div class="hl-modal-wrap">
+        <div class="hl-panel hl-modal" style="max-width:480px">
+          <div style="text-align:center">
+            <div style="font-size:28px;color:${r.won ? '#3ddc84' : '#ff493b'}">${r.won ? 'MISSION VICTORY' : 'SORTIE DEFEAT'}</div>
+            <div style="font-size:12px;color:#9cb2c4">${r.modeLabel}</div>
+          </div>
+
+          <div class="hl-panel" style="padding:12px;font-size:13px;line-height:1.7">
+            ${r.modeId === 'dogfight' || r.modeId === 'practice' ? `<div>SQUADRON SCORE: <b>BLU ${r.score[0]} — ${r.score[1]} RED</b></div>` : ''}
+            <div>ELIMINATIONS: <b>${r.kills}</b> · LOSSES: <b>${r.deaths}</b> · MISSILE DODGES: <b>${r.dodges}</b></div>
+            <div>REWARD: <b style="color:#38d9ff">+${r.xpEarned} XP</b> · <b style="color:#ffd23f">+$${r.creditsEarned}</b></div>
+            ${r.firstWinBonus ? `<div style="color:#ffb703">FIRST WIN TODAY BONUS: x2 XP + $250!</div>` : ''}
+            ${r.dailyCompletedNow ? `<div style="color:#3ddc84">DAILY MISSION COMPLETE!</div>` : ''}
+            ${r.leveledUpTo ? `<div style="color:#38d9ff">PROMOTED TO LEVEL ${r.leveledUpTo} (${getPilotRank(r.leveledUpTo).title})!</div>` : ''}
+            ${r.newAchievements.length > 0 ? `<div style="color:#ffd23f">ACHIEVEMENT: ${r.newAchievements.join(', ')}</div>` : ''}
+            <div style="font-size:11px;color:#9cb2c4">PILOT: LVL ${p.level} · $${p.credits} CREDITS</div>
+          </div>
+
+          <div class="hl-row">
+            <button class="hl-btn hl-btn-primary" id="btn-res-again">FLY AGAIN</button>
+            <button class="hl-btn" id="btn-res-menu">MAIN MENU</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.bind('btn-res-again', () => this.launchMode(r.modeId));
+    this.bind('btn-res-menu', () => {
+      this.engine.startMenuAttract();
+      this.showMainMenu();
+    });
+  }
+
+  private buildHudDom(): void {
+    const s = this.engine.saveStore.profile.streakSlots;
+    const iconForStreak = (id: string) => PIXEL_ICONS[id as StreakId] ?? PIXEL_ICONS.shield;
+
+    this.root.innerHTML = `
+      <div id="hud-layer">
+        <div id="hud-score" class="hl-panel hud-score-pill"></div>
+        <div class="hud-top-right">
+          <button class="hl-btn hud-btn-sm" id="hud-btn-cam">CAM</button>
+          <button class="hl-btn hud-btn-sm" id="hud-btn-intel">INTEL</button>
+          <button class="hl-btn hud-btn-sm" id="hud-btn-menu">MENU</button>
+        </div>
+
+        <div id="hud-boss" class="hl-panel hud-boss-bar" hidden></div>
+        <div id="hud-tut" class="hl-panel hud-tutorial-box" hidden></div>
+
+        <div class="hud-center-banner">
+          <div id="hud-takeoff" class="hl-panel hud-takeoff-box" hidden>
+            <div style="font-size:18px;color:#eef4f8">TAKE OFF</div>
+            <div style="font-size:11px;color:#ffd23f">HOLD ACCEL [SHIFT / FLAME]</div>
+            <div class="hud-takeoff-blocks"><i></i><i></i><i></i></div>
+          </div>
+          <div id="hud-banner" style="font-size:22px;color:#ffd23f;text-shadow:3px 3px 0 #000"></div>
+        </div>
+
+        <div id="hud-warn" class="hud-warning-line"></div>
+        <div id="hud-kf" class="hud-killfeed"></div>
+        <div id="hud-perf" class="hl-panel hud-perf-panel" hidden></div>
+
+        <!-- Desktop HUD Bottom Left -->
+        <div class="hl-panel hud-desktop-left">
+          <div style="display:flex;justify-content:space-between"><span>SPD <b id="d-spd">0</b></span><span>ALT <b id="d-alt">0</b></span></div>
+          <div style="display:flex;justify-content:space-between"><span>AMMO <b id="d-ammo">300</b></span><span>MSL <b id="d-msl">6</b></span></div>
+          <div style="display:flex;justify-content:space-between;align-items:center"><span>HULL</span><b id="d-hp" style="color:#3ddc84">100%</b></div>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span style="font-size:10px;color:#ff9a1f">BST</span>
+            <div class="hud-seg-row" id="d-boost">${'<i></i>'.repeat(10)}</div>
+          </div>
+        </div>
+
+        <!-- Desktop Kill Streaks -->
+        <div class="hud-desktop-streaks">
+          <button class="hl-btn hud-streak-btn" id="d-st-0">${iconForStreak(s[0])}<span>[1] READY</span></button>
+          <button class="hl-btn hud-streak-btn" id="d-st-1">${iconForStreak(s[1])}<span>[2] READY</span></button>
+        </div>
+
+        <!-- Desktop Bottom Right Hints -->
+        <div class="hud-desktop-right">
+          <div class="hl-panel" style="padding:6px 10px;font-size:10px;line-height:1.5;text-align:right">
+            <div>SPACE GUN · F MISSILE · Q ROLL</div>
+            <div>C CAMERA · TAB TARGET · X EJECT</div>
+          </div>
+        </div>
+
+        <!-- Mobile Left Streaks -->
+        <div class="hud-mobile-streaks">
+          <button class="hud-circle-btn" id="m-st-0" style="width:46px;height:46px">${iconForStreak(s[0])}<span class="cnt">1</span></button>
+          <button class="hud-circle-btn" id="m-st-1" style="width:46px;height:46px">${iconForStreak(s[1])}<span class="cnt">2</span></button>
+        </div>
+
+        <!-- Mobile Camera + Health -->
+        <div class="hud-mobile-cam">
+          <button class="hud-circle-btn" id="m-btn-cam">${PIXEL_ICONS.eye}</button>
+          <div class="hl-panel hud-hp-mini">
+            ${PIXEL_ICONS.health}
+            <div class="hud-seg-row" id="m-hp-segs">${'<i></i>'.repeat(6)}</div>
+          </div>
+        </div>
+
+        <!-- Mobile 4-Button Multitouch Combat Cluster -->
+        <div class="hud-mobile-cluster">
+          <button class="hud-circle-btn" id="m-btn-msl">${PIXEL_ICONS.missile}<div class="hud-seg-row" id="m-msl-segs" style="position:absolute;bottom:-7px">${'<i></i>'.repeat(6)}</div></button>
+          <button class="hud-circle-btn" id="m-btn-boost">${PIXEL_ICONS.boost}</button>
+          <button class="hud-circle-btn" id="m-btn-gun">${PIXEL_ICONS.cannon}<span class="cnt" id="m-ammo">300</span></button>
+          <button class="hud-circle-btn" id="m-btn-roll">${PIXEL_ICONS.roll}</button>
+        </div>
+
+        <!-- Mobile Bottom Telemetry Bar -->
+        <div class="hl-panel hud-mobile-strip">
+          <span>${PIXEL_ICONS.speed} <b id="m-spd">0</b></span>
+          <span>${PIXEL_ICONS.altitude} <b id="m-alt">0</b></span>
+          <span style="margin-left:auto;display:flex;align-items:center;gap:5px">
+            ${PIXEL_ICONS.boost}
+            <div class="hud-seg-row" id="m-boost-segs">${'<i></i>'.repeat(8)}</div>
+          </span>
+        </div>
+      </div>
+    `;
+
+    this.hudEl = document.getElementById('hud-layer')!;
+    this.hudScoreEl = document.getElementById('hud-score')!;
+    this.hudBannerEl = document.getElementById('hud-banner')!;
+    this.hudTakeoffWrap = document.getElementById('hud-takeoff')!;
+    this.hudTakeoffBlocks = Array.from(this.hudTakeoffWrap.querySelectorAll('i'));
+    this.hudWarningEl = document.getElementById('hud-warn')!;
+    this.hudTutorialEl = document.getElementById('hud-tut')!;
+    this.hudKillFeedEl = document.getElementById('hud-kf')!;
+    this.hudBossEl = document.getElementById('hud-boss')!;
+    this.hudPerfEl = document.getElementById('hud-perf')!;
+
+    this.hudSpdEl = document.getElementById('d-spd')!;
+    this.hudAltEl = document.getElementById('d-alt')!;
+    this.hudHpEl = document.getElementById('d-hp')!;
+    this.hudAmmoEl = document.getElementById('d-ammo')!;
+    this.hudMslEl = document.getElementById('d-msl')!;
+    this.hudBoostSegs = Array.from(document.querySelectorAll('#d-boost i'));
+
+    this.hudMobSpd = document.getElementById('m-spd')!;
+    this.hudMobAlt = document.getElementById('m-alt')!;
+    this.hudMobAmmo = document.getElementById('m-ammo')!;
+    this.hudMobMslSegs = Array.from(document.querySelectorAll('#m-msl-segs i'));
+    this.hudMobHpSegs = Array.from(document.querySelectorAll('#m-hp-segs i'));
+    this.hudMobBoostSegs = Array.from(document.querySelectorAll('#m-boost-segs i'));
+
+    this.hudStreakBtns = [document.getElementById('d-st-0')!, document.getElementById('d-st-1')!];
+    this.hudMobStreakBtns = [document.getElementById('m-st-0')!, document.getElementById('m-st-1')!];
+
+    this.bind('hud-btn-cam', () => this.engine.input.triggerCamera());
+    this.bind('m-btn-cam', () => this.engine.input.triggerCamera());
+    this.bind('hud-btn-menu', () => {
+      this.engine.togglePause();
+      this.openModal('pause');
+    });
+    this.bind('hud-btn-intel', () => {
+      this.engine.togglePause();
+      this.openModal('intel');
+    });
+    this.bind('d-st-0', () => this.engine.input.triggerStreak(0));
+    this.bind('d-st-1', () => this.engine.input.triggerStreak(1));
+    this.bind('m-st-0', () => this.engine.input.triggerStreak(0));
+    this.bind('m-st-1', () => this.engine.input.triggerStreak(1));
+
+    const bindHold = (id: string, btn: 'cannon' | 'missile' | 'boost' | 'roll') => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.engine.audio.unlock();
+        this.engine.input.setTouchButton(btn, true);
+      });
+      const up = (e: Event) => {
+        e.preventDefault();
+        this.engine.input.setTouchButton(btn, false);
+      };
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+      el.addEventListener('pointerleave', up);
+    };
+    bindHold('m-btn-gun', 'cannon');
+    bindHold('m-btn-msl', 'missile');
+    bindHold('m-btn-boost', 'boost');
+    bindHold('m-btn-roll', 'roll');
+
+    this.hudBuilt = true;
+  }
+
+  updateHud(snap: HudSnapshot): void {
+    if (snap.screen === 'paused') {
+      if (this.activeModal !== 'pause' && this.activeModal !== 'intel' && this.activeModal !== 'settings' && this.activeModal !== 'controls') {
+        this.openModal('pause');
+      }
+      return;
+    }
+    if (snap.screen !== 'play') return;
+
+    if (!this.hudBuilt || !this.hudEl) {
+      this.activeModal = 'none';
+      this.buildHudDom();
+    }
+
+    const p = snap.player;
+    const tSec = Math.max(0, Math.floor(snap.timeRemaining));
+    const timerStr = `${Math.floor(tSec / 60)}:${String(tSec % 60).padStart(2, '0')}`;
+
+    if (snap.modeId === 'dogfight' || snap.modeId === 'practice') {
+      this.hudScoreEl.textContent = `BLU ${snap.score[0]}   ${timerStr}   ${snap.score[1]} RED`;
+    } else if (snap.modeId === 'survival') {
+      this.hudScoreEl.textContent = `WAVE ${snap.wave}/5 · KILLS ${p.kills} · LIVES ${3 - p.deaths}`;
+    } else if (snap.modeId === 'raid') {
+      this.hudScoreEl.textContent = `RAID ${timerStr} · LIVES ${snap.livesRemaining}`;
+    } else {
+      this.hudScoreEl.textContent = snap.modeLabel;
+    }
+
+    this.hudTakeoffWrap.hidden = !snap.showTakeoff;
+    if (snap.showTakeoff) {
+      const lit = Math.floor(snap.takeoffCharge * 3.01);
+      this.hudTakeoffBlocks.forEach((b, idx) => b.classList.toggle('lit', idx < lit));
+    }
+
+    this.hudBannerEl.textContent = snap.bannerText;
+    this.hudWarningEl.textContent = snap.warningText;
+
+    if (snap.tutorialText) {
+      this.hudTutorialEl.hidden = false;
+      this.hudTutorialEl.textContent = snap.tutorialText;
+    } else {
+      this.hudTutorialEl.hidden = true;
+    }
+
+    if (snap.raidBoss && snap.raidBoss.active) {
+      this.hudBossEl.hidden = false;
+      const aliveT = snap.raidBoss.turrets.filter((t) => t.alive).length;
+      const pct = Math.round((snap.raidBoss.coreHp / snap.raidBoss.coreMaxHp) * 100);
+      this.hudBossEl.innerHTML = `<div style="display:flex;justify-content:space-between"><span>AEGIS CITADEL · PHASE ${snap.raidBoss.phase}</span><span>TURRETS ${aliveT}/4 · CORE ${pct}%</span></div>
+        <div class="hl-bar-track" style="margin-top:4px"><div class="hl-bar-fill" style="width:${pct}%;background:${snap.raidBoss.phase === 2 ? '#38d9ff' : '#ff7a1f'}"></div></div>`;
+    } else {
+      this.hudBossEl.hidden = true;
+    }
+
+    // Telemetry updates
+    const spdDisp = String(Math.round(p.speed * 1.65));
+    const altDisp = String(Math.max(0, Math.round(p.y * 3.28)));
+    const hpFrac = Math.max(0, Math.min(1, p.hp / p.spec.maxHp));
+    const ammoDisp = p.cannonReloadTimer > 0 ? 'RLD' : String(p.ammo);
+
+    this.hudSpdEl.textContent = spdDisp;
+    this.hudAltEl.textContent = altDisp;
+    this.hudAmmoEl.textContent = ammoDisp;
+    this.hudMslEl.textContent = String(p.missiles);
+    this.hudHpEl.textContent = `${Math.round(hpFrac * 100)}%`;
+
+    this.hudMobSpd.textContent = spdDisp;
+    this.hudMobAlt.textContent = altDisp;
+    this.hudMobAmmo.textContent = ammoDisp;
+
+    const dBoostLit = Math.round(p.boostFuel * 10);
+    this.hudBoostSegs.forEach((el, i) => el.classList.toggle('on', i < dBoostLit));
+
+    const mBoostLit = Math.round(p.boostFuel * 8);
+    this.hudMobBoostSegs.forEach((el, i) => el.classList.toggle('on', i < mBoostLit));
+
+    const mHpLit = Math.ceil(hpFrac * 6);
+    this.hudMobHpSegs.forEach((el, i) => el.classList.toggle('hp-on', i < mHpLit));
+
+    this.hudMobMslSegs.forEach((el, i) => el.classList.toggle('on', i < p.missiles));
+
+    // Kill-streak button states
+    ([0, 1] as const).forEach((idx) => {
+      const sid = snap.streakSlots[idx] as StreakId;
+      const def = STREAK_CATALOG[sid];
+      const ready = p.streakKills >= def.costKills && p.slotCooldowns[idx] <= 0;
+      const cd = Math.ceil(p.slotCooldowns[idx]);
+      const label = ready
+        ? `[${idx + 1}] READY`
+        : cd > 0
+          ? `[${idx + 1}] ${cd}S`
+          : `[${idx + 1}] ${p.streakKills}/${def.costKills}`;
+      const dBtn = this.hudStreakBtns[idx];
+      const mBtn = this.hudMobStreakBtns[idx];
+      if (dBtn) {
+        dBtn.classList.toggle('hl-btn-active', ready);
+        const sp = dBtn.querySelector('span');
+        if (sp) sp.textContent = label;
+      }
+      if (mBtn) {
+        mBtn.style.borderColor = ready ? '#ffb703' : '#3b6f84';
+      }
+    });
+
+    // Kill feed
+    this.hudKillFeedEl.innerHTML = snap.killFeed
+      .map(
+        (k) => `<div class="hud-killfeed-item"><span style="color:${k.killerTeam === 0 ? '#5aa9ff' : '#ff493b'}">${k.killer}</span> [${k.weapon}] <span style="color:${k.victimTeam === 0 ? '#5aa9ff' : '#ff493b'}">${k.victim}</span></div>`
+      )
+      .join('');
+
+    // Performance telemetry overlay
+    if (snap.showPerf) {
+      const st = this.engine.renderer.stats;
+      this.hudPerfEl.hidden = false;
+      this.hudPerfEl.innerHTML = `FPS ${st.fps} · CPU ${st.cpuFrameMs}ms${st.gpuFrameMs !== null ? ` · GPU ${st.gpuFrameMs}ms` : ''}<br>FBO ${st.lowResW}×${st.lowResH} · DC ${st.drawCalls} · TRIS ${st.triangles} · CULLED ${st.culledMeshes}`;
+    } else {
+      this.hudPerfEl.hidden = true;
+    }
+  }
+}

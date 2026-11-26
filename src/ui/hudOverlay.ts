@@ -1,0 +1,484 @@
+import type { CameraMode } from '../camera/cameraController';
+import type { CombatSystem, RaidBossState } from '../combat/combatSystem';
+import { CARRIER_ORIGIN } from '../environment/worldStructures';
+import type { InputActions } from '../input/inputManager';
+import { clamp, projectWorldToScreen, radToDeg } from '../math';
+import type { AircraftEntity } from '../physics/flightPhysics';
+import { getTerrainHeight } from '../terrain/worldTerrain';
+
+export interface HudOverlayContext {
+  player: AircraftEntity;
+  aircraft: readonly AircraftEntity[];
+  raidBoss: RaidBossState | null;
+  combat: CombatSystem;
+  viewProj: Float32Array;
+  cameraMode: CameraMode;
+  input: InputActions;
+  modeId: string;
+}
+
+/**
+ * Renders razor-sharp native-resolution 2D tactical overlays over the WebGL canvas:
+ * - Coastline radar minimap
+ * - 3D target lock-on brackets & Raid boss markers
+ * - Off-screen threat edge arrows
+ * - Converging timed missile evasion rings
+ * - Cockpit cyan holographic pitch ladder, tapes, and heading indicator
+ * - Touch drag reticle
+ */
+export class HudOverlay {
+  private readonly canvas: HTMLCanvasElement;
+  private readonly ctx: CanvasRenderingContext2D;
+  private readonly radarBgCanvas: HTMLCanvasElement;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2D HUD canvas context unavailable');
+    this.ctx = ctx;
+
+    // Pre-bake coastline terrain silhouette for radar background
+    this.radarBgCanvas = document.createElement('canvas');
+    this.radarBgCanvas.width = 96;
+    this.radarBgCanvas.height = 96;
+    this.bakeRadarTerrain();
+  }
+
+  private bakeRadarTerrain(): void {
+    const rctx = this.radarBgCanvas.getContext('2d');
+    if (!rctx) return;
+    const sz = 96;
+    const img = rctx.createImageData(sz, sz);
+    for (let y = 0; y < sz; y++) {
+      const wz = ((y / (sz - 1)) - 0.5) * 6800;
+      for (let x = 0; x < sz; x++) {
+        const wx = ((x / (sz - 1)) - 0.5) * 6800;
+        const h = getTerrainHeight(wx, wz);
+        const idx = (y * sz + x) * 4;
+        if (h > 2) {
+          img.data[idx] = 28;
+          img.data[idx + 1] = 74;
+          img.data[idx + 2] = 56;
+          img.data[idx + 3] = 255;
+        } else {
+          img.data[idx] = 8;
+          img.data[idx + 1] = 24;
+          img.data[idx + 2] = 42;
+          img.data[idx + 3] = 255;
+        }
+      }
+    }
+    rctx.putImageData(img, 0, 0);
+  }
+
+  clear(): void {
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+  }
+
+  draw(hud: HudOverlayContext): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    ctx.scale(dpr, dpr);
+
+    const vw = this.canvas.clientWidth || window.innerWidth;
+    const vh = this.canvas.clientHeight || window.innerHeight;
+    const { player, aircraft, raidBoss, viewProj, cameraMode, input } = hud;
+
+    // 1. Cockpit Holographic Frame & Flight Instruments
+    if (cameraMode === 'cockpit' && (player.phase === 'airborne' || player.phase === 'stalled')) {
+      this.drawCockpitHologram(ctx, vw, vh, player);
+    }
+
+    // 2. 3D Target Brackets & Lock-On Indicator
+    if (player.phase === 'airborne' || player.phase === 'stalled') {
+      this.drawTargetMarkers(ctx, vw, vh, player, aircraft, raidBoss, viewProj);
+      this.drawOffscreenIndicators(ctx, vw, vh, player, aircraft, raidBoss, viewProj);
+      this.drawEvasionRings(ctx, vw, vh, player, viewProj);
+    }
+
+    // 3. Touch Virtual Joystick Visual Feedback
+    if (input.touchActive) {
+      ctx.strokeStyle = 'rgba(235, 244, 252, 0.55)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(input.touchOriginX - 24, input.touchOriginY - 24, 48, 48);
+      ctx.fillStyle = '#ffd23f';
+      ctx.fillRect(
+        input.touchOriginX + input.touchVecX * 24 - 5,
+        input.touchOriginY - input.touchVecY * 24 - 5,
+        10,
+        10
+      );
+    }
+
+    // 4. Upper-Left Tactical Radar
+    this.drawRadar(ctx, player, aircraft, raidBoss);
+
+    ctx.restore();
+  }
+
+  private drawCockpitHologram(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    player: AircraftEntity
+  ): void {
+    const cx = w * 0.5;
+    const cy = h * 0.48;
+    const hudCol = '#4ef2ff';
+
+    // Dark cockpit canopy struts frame
+    ctx.strokeStyle = '#111924';
+    ctx.lineWidth = Math.max(8, w * 0.012);
+    ctx.beginPath();
+    ctx.moveTo(w * 0.14, h);
+    ctx.lineTo(w * 0.25, h * 0.14);
+    ctx.lineTo(w * 0.75, h * 0.14);
+    ctx.lineTo(w * 0.86, h);
+    ctx.stroke();
+
+    // Lower dashboard sill
+    ctx.fillStyle = '#0c1520';
+    ctx.fillRect(0, h * 0.8, w, h * 0.2);
+    ctx.strokeStyle = '#2c465c';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(-2, h * 0.8, w + 4, 4);
+
+    // Center gun bore crosshair
+    ctx.strokeStyle = hudCol;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx - 12, cy);
+    ctx.lineTo(cx - 4, cy);
+    ctx.moveTo(cx + 4, cy);
+    ctx.lineTo(cx + 12, cy);
+    ctx.moveTo(cx, cy - 12);
+    ctx.lineTo(cx, cy - 4);
+    ctx.moveTo(cx, cy + 4);
+    ctx.lineTo(cx, cy + 12);
+    ctx.stroke();
+
+    // Rotating Pitch Ladder inside clip region
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(cx - 130, cy - 115, 260, 230);
+    ctx.clip();
+    ctx.translate(cx, cy);
+    ctx.rotate(-player.roll);
+    const pitchPx = radToDeg(player.pitch) * 3.8;
+    ctx.font = 'bold 11px "Courier New", monospace';
+    ctx.fillStyle = hudCol;
+    ctx.strokeStyle = hudCol;
+    ctx.lineWidth = 1.5;
+
+    for (let deg = -40; deg <= 40; deg += 10) {
+      const y = -deg * 3.8 + pitchPx;
+      const half = deg === 0 ? 74 : 42;
+      ctx.beginPath();
+      if (deg < 0) ctx.setLineDash([4, 4]);
+      else ctx.setLineDash([]);
+      ctx.moveTo(-half, y);
+      ctx.lineTo(-16, y);
+      ctx.moveTo(16, y);
+      ctx.lineTo(half, y);
+      ctx.stroke();
+      if (deg !== 0) {
+        ctx.fillText(String(deg), half + 5, y + 4);
+      }
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Left vertical Speed Tape + Right vertical Altitude Tape
+    ctx.font = 'bold 12px "Courier New", monospace';
+    ctx.fillStyle = hudCol;
+    ctx.strokeStyle = hudCol;
+    ctx.lineWidth = 1.5;
+
+    const tapeTop = cy - 90;
+    const tapeBot = cy + 90;
+    const spdKts = Math.round(player.speed * 1.65);
+    const altFt = Math.max(0, Math.round(player.y * 3.28));
+
+    // Speed tape (left)
+    const lx = cx - Math.min(185, w * 0.28);
+    ctx.beginPath();
+    ctx.moveTo(lx, tapeTop);
+    ctx.lineTo(lx, tapeBot);
+    ctx.stroke();
+    ctx.fillText(`SPD ${spdKts}`, lx - 56, cy + 4);
+
+    // Altitude tape (right)
+    const rx = cx + Math.min(185, w * 0.28);
+    ctx.beginPath();
+    ctx.moveTo(rx, tapeTop);
+    ctx.lineTo(rx, tapeBot);
+    ctx.stroke();
+    ctx.fillText(`ALT ${altFt}`, rx + 10, cy + 4);
+
+    // Bottom Heading Tape
+    const hdgDeg = ((Math.round(radToDeg(player.yaw)) % 360) + 360) % 360;
+    const hy = h * 0.75;
+    ctx.beginPath();
+    ctx.moveTo(cx - 110, hy);
+    ctx.lineTo(cx + 110, hy);
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillText(String(hdgDeg).padStart(3, '0'), cx, hy - 8);
+    ctx.textAlign = 'left';
+  }
+
+  private drawTargetMarkers(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    player: AircraftEntity,
+    aircraft: readonly AircraftEntity[],
+    raidBoss: RaidBossState | null,
+    vp: Float32Array
+  ): void {
+    ctx.font = 'bold 11px "Courier New", monospace';
+
+    // Draw subtle diamonds on visible hostiles
+    for (const e of aircraft) {
+      if (e.team === player.team || (e.phase !== 'airborne' && e.phase !== 'stalled')) continue;
+      const p = projectWorldToScreen(e, vp, w, h);
+      if (!p.visible || p.depth <= 1) continue;
+      const isTarget = e.id === player.lockedTargetId;
+      const locked = isTarget && player.lockProgress >= 1.0;
+
+      const x = Math.round(p.x);
+      const y = Math.round(p.y);
+      const sz = isTarget ? (locked ? 13 : 16) : 7;
+
+      if (isTarget) {
+        ctx.strokeStyle = locked ? '#ff4040' : '#3ddc84';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(x - sz, y - sz, sz * 2, sz * 2);
+
+        // Lock progress bar above box
+        ctx.fillStyle = '#071420';
+        ctx.fillRect(x - 22, y - sz - 12, 44, 6);
+        ctx.fillStyle = locked ? '#ff4040' : '#38d9ff';
+        ctx.fillRect(x - 21, y - sz - 11, Math.round(42 * player.lockProgress), 4);
+
+        if (locked) {
+          ctx.fillStyle = '#ff4040';
+          ctx.fillText('LOCK', x - 14, y - sz - 16);
+        }
+        const dist = Math.round(Math.hypot(e.x - player.x, e.y - player.y, e.z - player.z));
+        ctx.fillStyle = '#3ddc84';
+        ctx.fillText(`${dist} M`, x - 18, y + sz + 13);
+      } else {
+        ctx.strokeStyle = 'rgba(255, 78, 62, 0.72)';
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(x - sz, y - sz, sz * 2, sz * 2);
+      }
+    }
+
+    // Raid Boss target brackets
+    if (raidBoss && raidBoss.active) {
+      for (const t of raidBoss.turrets) {
+        if (!t.alive) continue;
+        const p = projectWorldToScreen({ x: t.worldX, y: t.worldY + 4, z: t.worldZ }, vp, w, h);
+        if (!p.visible || p.depth <= 1) continue;
+        const isLocked = player.lockedTargetId === t.id && player.lockProgress >= 1;
+        ctx.strokeStyle = isLocked ? '#ff4040' : '#ffb703';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(p.x - 10, p.y - 10, 20, 20);
+      }
+      if (raidBoss.phase === 2) {
+        const p = projectWorldToScreen({ x: raidBoss.x, y: 72, z: raidBoss.z }, vp, w, h);
+        if (p.visible && p.depth > 1) {
+          ctx.strokeStyle = '#38d9ff';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(p.x - 16, p.y - 16, 32, 32);
+          ctx.fillStyle = '#38d9ff';
+          ctx.fillText('CITADEL CORE', p.x - 40, p.y - 22);
+        }
+      }
+    }
+  }
+
+  private drawOffscreenIndicators(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    player: AircraftEntity,
+    aircraft: readonly AircraftEntity[],
+    raidBoss: RaidBossState | null,
+    vp: Float32Array
+  ): void {
+    ctx.fillStyle = '#ff493b';
+    const margin = 16;
+
+    const drawArrowFor = (wx: number, wy: number, wz: number, color: string) => {
+      const p = projectWorldToScreen({ x: wx, y: wy, z: wz }, vp, w, h);
+      if (p.visible && p.depth > 1) return;
+      let dx = p.x - w * 0.5;
+      let dy = p.y - h * 0.5;
+      const a = Math.atan2(dy, dx);
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const k = Math.min(
+        (w * 0.5 - margin) / Math.max(1e-3, Math.abs(ca)),
+        (h * 0.5 - margin) / Math.max(1e-3, Math.abs(sa))
+      );
+      const ex = w * 0.5 + ca * k;
+      const ey = h * 0.5 + sa * k;
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(ex - 4), Math.round(ey - 4), 8, 8);
+    };
+
+    for (const e of aircraft) {
+      if (e.team === player.team || (e.phase !== 'airborne' && e.phase !== 'stalled')) continue;
+      drawArrowFor(e.x, e.y, e.z, '#ff493b');
+    }
+    if (raidBoss && raidBoss.active) {
+      drawArrowFor(raidBoss.x, 40, raidBoss.z, '#ffb703');
+    }
+  }
+
+  private drawEvasionRings(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    player: AircraftEntity,
+    vp: Float32Array
+  ): void {
+    if (!player.incomingMissileId || player.incomingRingProgress <= 0) return;
+    const p = projectWorldToScreen(player, vp, w, h);
+    const cx = p.visible ? p.x : w * 0.5;
+    const cy = p.visible ? p.y : h * 0.52;
+
+    const targetR = 44;
+    const outerR = Math.max(targetR, 145 * (1 - player.incomingRingProgress * 0.72));
+    const inWindow = player.incomingRingProgress >= 0.56 && player.incomingRingProgress <= 0.96;
+
+    // Inner red target ring
+    ctx.strokeStyle = inWindow ? '#ff2a2a' : '#ff5a44';
+    ctx.lineWidth = inWindow ? 3 : 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, targetR, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Shrinking outer yellow/green convergence ring
+    ctx.strokeStyle = inWindow ? '#3ddc84' : '#ffd23f';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([8, 6]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  private drawRadar(
+    ctx: CanvasRenderingContext2D,
+    player: AircraftEntity,
+    aircraft: readonly AircraftEntity[],
+    raidBoss: RaidBossState | null
+  ): void {
+    const pad = 10;
+    const size = 86;
+    const x0 = pad;
+    const y0 = pad;
+
+    ctx.save();
+    ctx.fillStyle = '#071522';
+    ctx.fillRect(x0 - 2, y0 - 2, size + 4, size + 4);
+    ctx.strokeStyle = '#3f7a8c';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x0 - 2, y0 - 2, size + 4, size + 4);
+
+    ctx.beginPath();
+    ctx.rect(x0, y0, size, size);
+    ctx.clip();
+
+    // Rotate terrain radar backdrop relative to player heading
+    const cx = x0 + size * 0.5;
+    const cy = y0 + size * 0.5;
+    const rangeMeters = 3200;
+    const scale = (size * 0.5) / rangeMeters;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(-player.yaw);
+    const mapPxSize = 6800 * scale;
+    const mapOffX = (-player.x / 6800) * mapPxSize - mapPxSize * 0.5;
+    const mapOffZ = (-player.z / 6800) * mapPxSize - mapPxSize * 0.5;
+    ctx.drawImage(this.radarBgCanvas, mapOffX, mapOffZ, mapPxSize, mapPxSize);
+    ctx.restore();
+
+    // Crosshairs
+    ctx.strokeStyle = 'rgba(63, 122, 140, 0.45)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x0, cy);
+    ctx.lineTo(x0 + size, cy);
+    ctx.moveTo(cx, y0);
+    ctx.lineTo(cx, y0 + size);
+    ctx.stroke();
+
+    const cosY = Math.cos(player.yaw);
+    const sinY = Math.sin(player.yaw);
+    const toRadar = (wx: number, wz: number): [number, number] => {
+      const dx = wx - player.x;
+      const dz = wz - player.z;
+      let rx = (dx * cosY + dz * sinY) * scale;
+      let rz = (-dx * sinY + dz * cosY) * scale;
+      const d = Math.hypot(rx, rz);
+      const maxR = size * 0.45;
+      if (d > maxR) {
+        rx *= maxR / d;
+        rz *= maxR / d;
+      }
+      return [cx + rx, cy + rz];
+    };
+
+    // Carrier marker
+    const [crx, cry] = toRadar(CARRIER_ORIGIN.x, CARRIER_ORIGIN.z);
+    ctx.fillStyle = '#ffd23f';
+    ctx.fillRect(crx - 2, cry - 3, 4, 6);
+
+    // Aircraft blips
+    for (const j of aircraft) {
+      if (j.id === player.id || (j.phase !== 'airborne' && j.phase !== 'stalled')) continue;
+      if (j.jammerTimer > 0) continue;
+      const [bx, by] = toRadar(j.x, j.z);
+      ctx.fillStyle = j.team === 0 ? '#5aa9ff' : '#ff4d3a';
+      ctx.fillRect(Math.round(bx - 2), Math.round(by - 2), 4, 4);
+    }
+
+    // Raid boss marker
+    if (raidBoss && raidBoss.active) {
+      const [rx, ry] = toRadar(raidBoss.x, raidBoss.z);
+      ctx.fillStyle = '#ff9f1c';
+      ctx.fillRect(Math.round(rx - 3), Math.round(ry - 3), 6, 6);
+    }
+
+    // Player triangle at center
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - 4);
+    ctx.lineTo(cx + 3, cy + 3);
+    ctx.lineTo(cx - 3, cy + 3);
+    ctx.closePath();
+    ctx.fill();
+
+    // North indicator
+    const [nx, ny] = toRadar(player.x, player.z - 2500);
+    ctx.fillStyle = '#eef4f8';
+    ctx.font = 'bold 9px "Courier New", monospace';
+    ctx.fillText('N', clamp(nx - 3, x0 + 3, x0 + size - 9), clamp(ny + 3, y0 + 9, y0 + size - 3));
+
+    ctx.restore();
+  }
+}
