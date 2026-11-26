@@ -1,0 +1,22 @@
+{
+  "name": "HAWKLINE — Arcade Aerial Combat",
+  "short_name": "HAWKLINE",
+  "description": "Own the Skies. Break the Formation. Retro 3D WebGL2 aerial combat game.",
+  "start_url": "./",
+  "display": "fullscreen",
+  "orientation": "any",
+  "background_color": "#07131d",
+  "theme_color": "#0b1e2e",
+  "icons": [
+    {
+      "src": "./icons/hawkline-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "./icons/hawkline-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml"
+    }
+  ]
+}

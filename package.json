@@ -1,0 +1,25 @@
+{
+  "name": "hawkline",
+  "version": "1.0.0",
+  "private": true,
+  "description": "HAWKLINE — Original retro 3D aerial combat game built with WebGL 2, procedural voxel geometry, arcade flight physics, and tactical AI.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "build:offline": "tsc --noEmit && node scripts/build-offline.mjs",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "node tests/e2e/verify-browser.mjs",
+    "typecheck": "tsc --noEmit",
+    "server": "node --experimental-strip-types server/index.ts"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "playwright": "^1.52.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1",
+    "vite": "^6.2.6"
+  }
+}

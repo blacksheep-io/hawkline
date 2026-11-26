@@ -1,0 +1,24 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-offline/
+.vite/
+
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# HAR captures & private reference dumps (NEVER commit)
+*.har
+*.har.json
+
+# Test artifacts & temporary screenshots
+test-results/
+playwright-report/
+.tmp/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+*.log
