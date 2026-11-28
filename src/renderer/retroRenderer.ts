@@ -1,3 +1,4 @@
+import { buildCloudPanorama } from '../environment/cloudPanorama';
 import {
   extractFrustumPlanes,
   type FrustumPlane,
@@ -7,15 +8,12 @@ import {
 import {
   MESH_FRAG,
   MESH_INSTANCED_VERT,
-  MESH_VERT,
   OCEAN_FRAG,
   OCEAN_VERT,
-  POST_FRAG,
-  POST_VERT,
   SKY_FRAG,
   SKY_VERT
 } from '../shaders';
-import { FramebufferTarget } from './framebuffer';
+import { PixelScene } from './pixelScene';
 import { InstancedMeshBatch, MeshBuffer, type MeshGeometryData } from './meshBuffer';
 import { ParticleRenderer } from './particleRenderer';
 import { ShaderProgram } from './shaderProgram';
@@ -102,9 +100,8 @@ export class RetroRenderer {
 
   private readonly skyShader: ShaderProgram;
   private readonly oceanShader: ShaderProgram;
-  private readonly meshShader: ShaderProgram;
+  private readonly pixelScene: PixelScene;
   private readonly instancedShader: ShaderProgram;
-  private readonly postShader: ShaderProgram;
 
   private readonly emptyVao: WebGLVertexArrayObject;
   private readonly oceanVao: WebGLVertexArrayObject;
@@ -113,12 +110,13 @@ export class RetroRenderer {
   private readonly oceanIndexCount: number;
 
   private terrainMapTex: WebGLTexture;
+  private readonly cloudTexture: WebGLTexture;
   private worldHalfSize = 4800;
 
-  private fbo: FramebufferTarget;
   private quality: QualityPreset = 'auto';
   private adaptiveTargetH = 270;
   private rollingFrameMs = 16.0;
+  private adaptationTime = 0;
 
   private weather: WeatherPreset = 0;
   private readonly frustumPlanes: FrustumPlane[] = [];
@@ -172,10 +170,19 @@ export class RetroRenderer {
     this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2') as { TIME_ELAPSED_EXT: number } | null;
 
     this.skyShader = new ShaderProgram(gl, SKY_VERT, SKY_FRAG, 'sky');
+    const cloudTexture = gl.createTexture();
+    if (!cloudTexture) throw new Error('Failed to allocate cloud panorama');
+    this.cloudTexture = cloudTexture;
+    const clouds = buildCloudPanorama();
+    gl.bindTexture(gl.TEXTURE_2D, cloudTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, clouds.width, clouds.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, clouds.pixels);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     this.oceanShader = new ShaderProgram(gl, OCEAN_VERT, OCEAN_FRAG, 'ocean');
-    this.meshShader = new ShaderProgram(gl, MESH_VERT, MESH_FRAG, 'mesh');
+    this.pixelScene = new PixelScene(canvas, gl);
     this.instancedShader = new ShaderProgram(gl, MESH_INSTANCED_VERT, MESH_FRAG, 'meshInstanced');
-    this.postShader = new ShaderProgram(gl, POST_VERT, POST_FRAG, 'post');
 
     const emptyVao = gl.createVertexArray();
     if (!emptyVao) throw new Error('Failed to create fullscreen VAO');
@@ -230,7 +237,6 @@ export class RetroRenderer {
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
 
-    this.fbo = new FramebufferTarget(gl, 480, 270);
     this.particles = new ParticleRenderer(gl);
 
     gl.enable(gl.CULL_FACE);
@@ -250,7 +256,7 @@ export class RetroRenderer {
   }
 
   createMesh(data: MeshGeometryData): MeshBuffer {
-    return new MeshBuffer(this.gl, data);
+    return new MeshBuffer(data);
   }
 
   createInstancedBatch(data: MeshGeometryData, maxInstances: number): InstancedMeshBatch {
@@ -282,22 +288,14 @@ export class RetroRenderer {
     const cssH = Math.max(1, this.canvas.clientHeight || window.innerHeight);
     const aspect = cssW / cssH;
 
-    let targetShortOrH = 260;
-    if (this.quality === 'low') {
-      targetShortOrH = 195;
-    } else if (this.quality === 'high') {
-      targetShortOrH = 315;
-    } else {
-      targetShortOrH = Math.round(this.adaptiveTargetH);
-    }
-
-    // Keep portrait mobile crisp without starving horizontal FOV
-    const lowH = aspect < 1 ? Math.round(targetShortOrH * 1.15) : targetShortOrH;
-    const lowW = Math.max(96, Math.round(lowH * aspect));
-    this.fbo.resize(lowW, lowH);
-    this.stats.lowResW = this.fbo.width;
-    this.stats.lowResH = this.fbo.height;
-    this.stats.effectiveScale = Number((this.fbo.height / cssH).toFixed(2));
+    const density = this.quality === 'high' ? 360 : this.quality === 'low' ? 216 : this.adaptiveTargetH;
+    // Give portrait pilots enough horizontal samples to read an approaching jet.
+    const lowH = Math.max(1, Math.min(displayH, Math.round(density / Math.sqrt(Math.min(aspect, 1)))));
+    const lowW = Math.max(1, Math.min(displayW, Math.round(lowH * aspect)));
+    this.pixelScene.target.setSize(lowW, lowH);
+    this.stats.lowResW = lowW;
+    this.stats.lowResH = lowH;
+    this.stats.effectiveScale = Number((lowH / cssH).toFixed(2));
   }
 
   beginScene(
@@ -337,7 +335,7 @@ export class RetroRenderer {
 
     extractFrustumPlanes(cam.viewProj, this.frustumPlanes);
 
-    this.fbo.bind();
+    this.pixelScene.begin(cam, WEATHER_PROFILES[this.weather]);
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
@@ -347,6 +345,9 @@ export class RetroRenderer {
     gl.disable(gl.DEPTH_TEST);
     gl.depthMask(false);
     this.skyShader.use();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.cloudTexture);
+    this.skyShader.setInt('uCloudMap', 0);
     this.skyShader.setVec3('uCamPos', cam.pos.x, cam.pos.y, cam.pos.z);
     this.skyShader.setVec3('uCamForward', cam.forward.x, cam.forward.y, cam.forward.z);
     this.skyShader.setVec3('uCamRight', cam.right.x, cam.right.y, cam.right.z);
@@ -392,20 +393,6 @@ export class RetroRenderer {
     this.stats.triangles += Math.floor(this.oceanIndexCount / 3);
     gl.enable(gl.CULL_FACE);
 
-    // Prepare standard mesh shader uniforms once for the frame
-    this.meshShader.use();
-    this.meshShader.setMat4('uViewProj', cam.viewProj);
-    this.meshShader.setVec3('uCamPos', cam.pos.x, cam.pos.y, cam.pos.z);
-    this.meshShader.setVec3('uSunDir', light.sunDir[0], light.sunDir[1], light.sunDir[2]);
-    this.meshShader.setVec3('uSunColor', light.sunColor[0], light.sunColor[1], light.sunColor[2]);
-    this.meshShader.setVec3('uAmbientSky', light.ambientSky[0], light.ambientSky[1], light.ambientSky[2]);
-    this.meshShader.setVec3('uAmbientGround', light.ambientGround[0], light.ambientGround[1], light.ambientGround[2]);
-    this.meshShader.setVec3('uHorizonColor', light.horizonColor[0], light.horizonColor[1], light.horizonColor[2]);
-    this.meshShader.setFloat('uFogStart', light.fogStart);
-    this.meshShader.setFloat('uFogEnd', light.fogEnd);
-    this.meshShader.setFloat('uHitFlash', 0);
-    this.meshShader.setVec3('uShieldTint', 0.2, 0.85, 1.0);
-    this.meshShader.setFloat('uShieldAmount', 0);
 
     return true;
   }
@@ -420,8 +407,7 @@ export class RetroRenderer {
     center?: Vec3,
     radiusOverride?: number,
     hitFlash = 0,
-    shieldAmount = 0,
-    disableCull = false
+    shieldAmount = 0
   ): void {
     if (center) {
       const r = radiusOverride ?? mesh.boundingRadius;
@@ -430,18 +416,19 @@ export class RetroRenderer {
         return;
       }
     }
-    const { gl } = this;
-    if (disableCull) gl.disable(gl.CULL_FACE);
-    this.meshShader.setMat4('uModel', modelMatrix);
-    this.meshShader.setFloat('uHitFlash', hitFlash);
-    this.meshShader.setFloat('uShieldAmount', shieldAmount);
-    mesh.draw();
-    if (disableCull) gl.enable(gl.CULL_FACE);
+    this.pixelScene.submit(mesh, modelMatrix, hitFlash, shieldAmount);
+    this.stats.drawCalls++;
+    this.stats.triangles += mesh.triangleCount;
+  }
+
+  drawDeckShadow(mesh: MeshBuffer, transform: Float32Array, deckY: number): void {
+    this.pixelScene.deckShadow(mesh, transform, deckY);
     this.stats.drawCalls++;
     this.stats.triangles += mesh.triangleCount;
   }
 
   prepareInstancedPass(viewProj: Float32Array): void {
+    this.pixelScene.renderWorld();
     const light = WEATHER_PROFILES[this.weather];
     this.instancedShader.use();
     this.instancedShader.setMat4('uViewProj', viewProj);
@@ -492,30 +479,9 @@ export class RetroRenderer {
     this.stats.triangles += pStats.triangles;
     this.stats.particles = pStats.particles;
 
-    // 4. Retro post-processing pass onto default screen framebuffer
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.disable(gl.DEPTH_TEST);
-    gl.disable(gl.CULL_FACE);
-
-    this.postShader.use();
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.fbo.colorTex);
-    this.postShader.setInt('uSceneTex', 0);
-    this.postShader.setVec2('uLowRes', this.fbo.width, this.fbo.height);
-    this.postShader.setFloat('uQuantSteps', this.quality === 'low' ? 18.0 : 28.0);
-    this.postShader.setFloat('uDitherStrength', 0.85);
-    this.postShader.setFloat('uDamageVignette', damageVignette);
-    this.postShader.setFloat('uCounterPulse', counterPulse);
-
-    gl.bindVertexArray(this.emptyVao);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.pixelScene.present(this.canvas.width, this.canvas.height, damageVignette, counterPulse);
     this.stats.drawCalls++;
-    this.stats.triangles += 1;
-
-    gl.enable(gl.CULL_FACE);
-    gl.enable(gl.DEPTH_TEST);
-    gl.bindVertexArray(null);
+    this.stats.triangles++;
 
     if (this.timerExt && this.activeTimerQuery) {
       gl.endQuery(this.timerExt.TIME_ELAPSED_EXT);
@@ -537,11 +503,13 @@ export class RetroRenderer {
     }
 
     this.rollingFrameMs = this.rollingFrameMs * 0.9 + (deltaSec * 1000) * 0.1;
-    if (this.quality === 'auto') {
-      if (this.rollingFrameMs > 20.5 && this.adaptiveTargetH > 180) {
-        this.adaptiveTargetH = Math.max(180, this.adaptiveTargetH - 4);
-      } else if (this.rollingFrameMs < 14.0 && this.adaptiveTargetH < 310) {
-        this.adaptiveTargetH = Math.min(310, this.adaptiveTargetH + 1);
+    this.adaptationTime += deltaSec;
+    if (this.quality === 'auto' && this.adaptationTime >= 1.5) {
+      this.adaptationTime = 0;
+      if (this.rollingFrameMs > 23) {
+        this.adaptiveTargetH = Math.max(192, this.adaptiveTargetH - 24);
+      } else if (this.rollingFrameMs < 17.5) {
+        this.adaptiveTargetH = Math.min(336, this.adaptiveTargetH + 12);
       }
     }
   }
@@ -550,15 +518,14 @@ export class RetroRenderer {
     const { gl } = this;
     this.skyShader.dispose();
     this.oceanShader.dispose();
-    this.meshShader.dispose();
+    this.pixelScene.dispose();
     this.instancedShader.dispose();
-    this.postShader.dispose();
     this.particles.dispose();
-    this.fbo.dispose();
     gl.deleteVertexArray(this.emptyVao);
     gl.deleteVertexArray(this.oceanVao);
     gl.deleteBuffer(this.oceanVbo);
     gl.deleteBuffer(this.oceanIbo);
     gl.deleteTexture(this.terrainMapTex);
+    gl.deleteTexture(this.cloudTexture);
   }
 }

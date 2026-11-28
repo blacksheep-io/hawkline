@@ -4,6 +4,12 @@ import type { MeshGeometryData } from '../renderer';
 export const WORLD_HALF_SIZE = 4800;
 export const TERRAIN_CHUNK_SIZE = 1200; // 8x8 chunks across 9600m x 9600m
 
+// Low tropical cays flank the outbound channel. The middle stays clear for launch.
+const CAYS = [
+  [-525, -1030, 175, 85], [655, -1280, 165, 110], [-420, -1690, 94, 62],
+  [245, -2100, 135, 72], [-620, 670, 140, 110], [620, 520, 115, 75],
+] as const;
+
 /**
  * Deterministic terrain heightfield shared 1-to-1 by 3D mesh generation,
  * GPU coastal ocean shading, physics collision, and AI terrain avoidance.
@@ -60,6 +66,12 @@ export function getTerrainHeight(x: number, z: number): number {
     const channelClear = 1 - smoothstep(320, 580, absX);
     mask *= 1 - channelClear;
   }
+  for (const [cx, cz, rx, rz] of CAYS) {
+    if (Math.abs(x - cx) > rx * 1.1 || Math.abs(z - cz) > rz * 1.1) continue;
+    const edge = Math.hypot((x - cx) / rx, (z - cz) / rz) + (baseFbm - .5) * .38;
+    mask = Math.max(mask, .23 * (1 - smoothstep(.07, 1., edge)));
+  }
+  mask *= 1 - smoothstep(4280, 4770, Math.max(absX, absZ));
 
   // Flatten port quay apron on western waterfront (x in [-1180..-820], z in [-550..550])
   if (x > -1220 && x < -780 && Math.abs(z) < 620) {
@@ -97,28 +109,27 @@ export function generateTerrainCoastalMap(size = 256): Uint8Array {
 }
 
 function getBiomeColor(height: number, slopeY: number): [number, number, number] {
-  if (height < 4.5) {
+  if (height < 7) {
     // Wet beach / warm coastal sand
-    return [0.85, 0.77, 0.53];
+    return [0.94, 0.84, 0.60];
   }
   if (slopeY < 0.72 && height > 12) {
     // Steep coastal rock cliff
-    return height > 140 ? [0.40, 0.44, 0.49] : [0.34, 0.37, 0.40];
+    return height > 140 ? [0.48, 0.54, 0.54] : [0.54, 0.49, 0.39];
   }
   if (height < 55) {
     // Lush emerald coastal meadow
-    return [0.24, 0.58, 0.25];
+    return [0.36, 0.64, 0.28];
   }
   if (height < 165) {
     // Deep forest olive ridge
-    return [0.14, 0.38, 0.21];
+    return [0.20, 0.47, 0.29];
   }
   if (height < 250) {
-    // Alpine grey-slate stone
-    return [0.46, 0.49, 0.54];
+    return [0.22, 0.43, 0.33];
   }
-  // High peak snow cap
-  return [0.88, 0.92, 0.96];
+  // Exposed volcanic ridgeline.
+  return [0.37, 0.48, 0.42];
 }
 
 export interface TerrainChunk {
@@ -153,16 +164,19 @@ export function buildTerrainChunks(): { chunks: TerrainChunk[]; trees: TreePlace
     maxH: number;
   } => {
     const stride = cells + 1;
-    const heights = new Float32Array(stride * stride);
+    // A one-vertex apron supplies central differences and matches adjacent
+    // chunks at their seam without four extra noise evaluations per vertex.
+    const padded = stride + 2;
+    const heights = new Float32Array(padded * padded);
     let maxH = -999;
 
-    for (let gz = 0; gz < stride; gz++) {
+    for (let gz = -1; gz <= stride; gz++) {
       const wz = minZ + gz * step;
-      for (let gx = 0; gx < stride; gx++) {
+      for (let gx = -1; gx <= stride; gx++) {
         const wx = minX + gx * step;
         const h = getTerrainHeight(wx, wz);
-        heights[gz * stride + gx] = h;
-        if (h > maxH) maxH = h;
+        heights[(gz + 1) * padded + gx + 1] = h;
+        if (gx >= 0 && gx < stride && gz >= 0 && gz < stride && h > maxH) maxH = h;
       }
     }
 
@@ -178,19 +192,15 @@ export function buildTerrainChunks(): { chunks: TerrainChunk[]; trees: TreePlace
       const wz = minZ + gz * step;
       for (let gx = 0; gx < stride; gx++) {
         const wx = minX + gx * step;
-        const h = heights[gz * stride + gx];
+        const sample = (gz + 1) * padded + gx + 1;
+        const h = heights[sample];
         // Clamp underwater terrain skirting slightly below y=0 for clean water intersection
         const y = Math.max(-14, h);
 
         // Central-difference surface normal from shared heightfield
-        const eps = step * 0.5;
-        const hL = getTerrainHeight(wx - eps, wz);
-        const hR = getTerrainHeight(wx + eps, wz);
-        const hD = getTerrainHeight(wx, wz - eps);
-        const hU = getTerrainHeight(wx, wz + eps);
-        let nx = hL - hR;
-        let ny = 2 * eps;
-        let nz = hD - hU;
+        let nx = heights[sample - 1] - heights[sample + 1];
+        let ny = 2 * step;
+        let nz = heights[sample - padded] - heights[sample + padded];
         const nLen = Math.hypot(nx, ny, nz) || 1;
         nx /= nLen;
         ny /= nLen;
@@ -207,7 +217,7 @@ export function buildTerrainChunks(): { chunks: TerrainChunk[]; trees: TreePlace
         verts[o + 6] = r;
         verts[o + 7] = g;
         verts[o + 8] = b;
-        verts[o + 9] = 1.0;
+        verts[o + 9] = -1.0;
       }
     }
 
@@ -217,10 +227,11 @@ export function buildTerrainChunks(): { chunks: TerrainChunk[]; trees: TreePlace
         const b = a + 1;
         const c = a + stride;
         const d = c + 1;
-        const ha = heights[a];
-        const hb = heights[b];
-        const hc = heights[c];
-        const hd = heights[d];
+        const sample = (gz + 1) * padded + gx + 1;
+        const ha = heights[sample];
+        const hb = heights[sample + 1];
+        const hc = heights[sample + padded];
+        const hd = heights[sample + padded + 1];
         // Skip submerged ocean quads to minimize overdraw
         if (ha <= -1 && hb <= -1 && hc <= -1 && hd <= -1) continue;
         inds.push(a, c, b, b, c, d);
@@ -257,13 +268,13 @@ export function buildTerrainChunks(): { chunks: TerrainChunk[]; trees: TreePlace
         lod1: lod1Res.mesh ?? lod0Res.mesh
       });
 
-      // Deterministic coastal/forest pine placement on non-port land
-      for (let i = 0; i < 18; i++) {
+      // Coastal palm groves on the low slopes and cays.
+      for (let i = 0; i < 70; i++) {
         const tx = minX + rng.range(40, TERRAIN_CHUNK_SIZE - 40);
         const tz = minZ + rng.range(40, TERRAIN_CHUNK_SIZE - 40);
         if (tx > -1250 && tx < -750 && Math.abs(tz) < 660) continue; // Keep port apron clear
         const ty = getTerrainHeight(tx, tz);
-        if (ty > 10 && ty < 145) {
+        if (ty > 3 && ty < 120) {
           const hSlope = Math.abs(getTerrainHeight(tx + 12, tz) - ty);
           if (hSlope < 7) {
             trees.push({

@@ -107,16 +107,21 @@ export class HudOverlay {
 
     // 3. Touch Virtual Joystick Visual Feedback
     if (input.touchActive) {
-      ctx.strokeStyle = 'rgba(235, 244, 252, 0.55)';
+      ctx.fillStyle = 'rgba(19, 33, 57, 0.5)';
+      ctx.strokeStyle = 'rgba(245, 241, 214, 0.72)';
       ctx.lineWidth = 2;
-      ctx.strokeRect(input.touchOriginX - 24, input.touchOriginY - 24, 48, 48);
-      ctx.fillStyle = '#ffd23f';
-      ctx.fillRect(
-        input.touchOriginX + input.touchVecX * 24 - 5,
-        input.touchOriginY - input.touchVecY * 24 - 5,
-        10,
-        10
-      );
+      ctx.beginPath();
+      ctx.arc(input.touchOriginX, input.touchOriginY, 36, 0, 2 * Math.PI);
+      ctx.fill();
+      ctx.setLineDash([6, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const knobX = Math.round(input.touchOriginX + input.touchVecX * 32);
+      const knobY = Math.round(input.touchOriginY - input.touchVecY * 32);
+      ctx.fillStyle = '#202d44';
+      ctx.fillRect(knobX - 8, knobY - 8, 16, 16);
+      ctx.fillStyle = '#ffb46a';
+      ctx.fillRect(knobX - 5, knobY - 5, 10, 10);
     }
 
     // 4. Upper-Left Tactical Radar
@@ -245,8 +250,6 @@ export class HudOverlay {
     raidBoss: RaidBossState | null,
     vp: Float32Array
   ): void {
-    ctx.font = 'bold 11px "Courier New", monospace';
-
     // Draw subtle diamonds on visible hostiles
     for (const e of aircraft) {
       if (e.team === player.team || (e.phase !== 'airborne' && e.phase !== 'stalled')) continue;
@@ -260,23 +263,42 @@ export class HudOverlay {
       const sz = isTarget ? (locked ? 13 : 16) : 7;
 
       if (isTarget) {
-        ctx.strokeStyle = locked ? '#ff4040' : '#3ddc84';
+        ctx.save();
+        ctx.font = '12px "Flight Deck", monospace';
+        ctx.textAlign = 'center';
+        const stateColor = locked ? '#87e7a4' : '#ffbc74';
+        ctx.strokeStyle = stateColor;
         ctx.lineWidth = 2;
-        ctx.strokeRect(x - sz, y - sz, sz * 2, sz * 2);
-
-        // Lock progress bar above box
-        ctx.fillStyle = '#071420';
-        ctx.fillRect(x - 22, y - sz - 12, 44, 6);
-        ctx.fillStyle = locked ? '#ff4040' : '#38d9ff';
-        ctx.fillRect(x - 21, y - sz - 11, Math.round(42 * player.lockProgress), 4);
-
-        if (locked) {
-          ctx.fillStyle = '#ff4040';
-          ctx.fillText('LOCK', x - 14, y - sz - 16);
+        ctx.beginPath();
+        for (const sx of [-1, 1]) {
+          for (const sy of [-1, 1]) {
+            ctx.moveTo(x + sx * (sz - 7), y + sy * sz);
+            ctx.lineTo(x + sx * sz, y + sy * sz);
+            ctx.lineTo(x + sx * sz, y + sy * (sz - 7));
+          }
         }
+        ctx.stroke();
+        // The status label fills during acquisition. The separate cyan bar is the target's hull.
+        const label = locked ? 'LOCK' : 'ACQ';
+        const tagW = 43;
+        const tagY = y - sz - 29;
+        ctx.fillStyle = '#121b30';
+        ctx.fillRect(x - 23, tagY, 46, 18);
+        ctx.fillStyle = stateColor;
+        ctx.fillText(label, x, tagY + 13);
+        if (!locked) ctx.fillRect(x - 21, tagY + 15, Math.round(42 * clamp(player.lockProgress, 0, 1)), 2);
+        ctx.fillStyle = '#111b31';
+        ctx.fillRect(x - 23, y - sz - 9, 46, 7);
+        ctx.fillStyle = '#82cdf6';
+        ctx.fillRect(x - 21, y - sz - 7, Math.round((tagW - 1) * clamp(e.hp / e.spec.maxHp, 0, 1)), 3);
         const dist = Math.round(Math.hypot(e.x - player.x, e.y - player.y, e.z - player.z));
-        ctx.fillStyle = '#3ddc84';
-        ctx.fillText(`${dist} M`, x - 18, y + sz + 13);
+        const range = `${dist} M`;
+        const rangeW = Math.ceil(ctx.measureText(range).width) + 10;
+        ctx.fillStyle = '#121b30';
+        ctx.fillRect(Math.round(x - rangeW / 2), y + sz + 2, rangeW, 17);
+        ctx.fillStyle = stateColor;
+        ctx.fillText(range, x, y + sz + 15);
+        ctx.restore();
       } else {
         ctx.strokeStyle = 'rgba(255, 78, 62, 0.72)';
         ctx.lineWidth = 1.5;
@@ -387,11 +409,12 @@ export class HudOverlay {
     raidBoss: RaidBossState | null
   ): void {
     const pad = 10;
-    const size = 86;
+    const size = this.canvas.clientWidth < 600 ? 64 : 88;
     const x0 = pad;
     const y0 = pad;
 
     ctx.save();
+    ctx.imageSmoothingEnabled = false;
     ctx.fillStyle = '#071522';
     ctx.fillRect(x0 - 2, y0 - 2, size + 4, size + 4);
     ctx.strokeStyle = '#3f7a8c';

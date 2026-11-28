@@ -1,7 +1,8 @@
 import { AIRCRAFT_SPECS, type AircraftSpec } from '../aircraft/aircraftConfig';
+import { AIRFRAME_MOUNTS } from '../aircraft/airframeMounts';
 import type { ColliderBox } from '../environment/worldStructures';
 import { CARRIER_DECK_Y, CARRIER_ORIGIN } from '../environment/worldStructures';
-import { clamp, forwardFromYawPitch, sphereIntersectsAABB, wrapAngle } from '../math';
+import { clamp, composeAircraftModelMat4, createMat4, forwardFromYawPitch, sphereIntersectsAABB, wrapAngle } from '../math';
 import { getTerrainHeight } from '../terrain/worldTerrain';
 
 export type AssistMode = 'easy' | 'auto' | 'expert';
@@ -312,6 +313,34 @@ export function placeAircraftForSpawn(
 }
 
 const tmpFwd = { x: 0, y: 0, z: 0 };
+const trailMatrix = createMat4();
+
+export function stepContrails(ent: AircraftEntity, dt: number): void {
+  // Age wingtip contrail nodes
+  for (let i = ent.trails.length - 1; i >= 0; i--) {
+    ent.trails[i].age += dt;
+    if (ent.trails[i].age > 0.95) {
+      ent.trails.splice(i, 1);
+    }
+  }
+  if (ent.phase !== 'airborne' && ent.phase !== 'stalled') return;
+  // Keep a live endpoint on each wing, freezing a pair into the trail every 35 ms.
+  ent.trailSampleTimer += dt;
+  if (!ent.trails.length || ent.trailSampleTimer >= 0.035) {
+    ent.trailSampleTimer %= 0.035;
+    ent.trails.push({ lx: 0, ly: 0, lz: 0, rx: 0, ry: 0, rz: 0, age: 0 });
+  }
+  const { tipX, tipZ } = AIRFRAME_MOUNTS[ent.spec.id];
+  const m = composeAircraftModelMat4(ent, ent.yaw, ent.pitch, ent.roll, 1, 1, 1, trailMatrix);
+  const node = ent.trails[ent.trails.length - 1];
+  node.lx = ent.x + m[8] * tipZ - m[0] * tipX;
+  node.ly = ent.y + m[9] * tipZ - m[1] * tipX;
+  node.lz = ent.z + m[10] * tipZ - m[2] * tipX;
+  node.rx = ent.x + m[8] * tipZ + m[0] * tipX;
+  node.ry = ent.y + m[9] * tipZ + m[1] * tipX;
+  node.rz = ent.z + m[10] * tipZ + m[2] * tipX;
+  node.age = 0;
+}
 
 /**
  * Advances one fixed-timestep physics step (`dt = 1/60`) for a single aircraft.
@@ -388,13 +417,7 @@ export function stepAircraftPhysics(
     ent.missileReloadTimer = 0;
   }
 
-  // Age wingtip contrail nodes
-  for (let i = ent.trails.length - 1; i >= 0; i--) {
-    ent.trails[i].age += dt;
-    if (ent.trails[i].age > 0.95) {
-      ent.trails.splice(i, 1);
-    }
-  }
+  if (ent.phase !== 'airborne' && ent.phase !== 'stalled') stepContrails(ent, dt);
 
   if (ent.phase === 'destroyed') {
     ent.respawnTimer -= dt;
@@ -604,29 +627,7 @@ export function stepAircraftPhysics(
     ent.yaw = wrapAngle(ent.yaw + clamp(diff * 2.2, -1.2, 1.2) * dt);
   }
 
-  // Sample wingtip contrail ribbon every 0.035s at high speed/turn
-  ent.trailSampleTimer += dt;
-  if (ent.trailSampleTimer >= 0.035) {
-    ent.trailSampleTimer = 0;
-    const wingspan = spec.id === 'bulwark' ? 4.2 : 3.4;
-    const cy = Math.cos(ent.yaw);
-    const sy = Math.sin(ent.yaw);
-    const cr = Math.cos(ent.roll);
-    const sr = Math.sin(ent.roll);
-    // Approximate world right vector with bank
-    const rx = cy * cr * wingspan;
-    const ry = -sr * wingspan;
-    const rz = sy * cr * wingspan;
-    ent.trails.push({
-      lx: ent.x - rx,
-      ly: ent.y - ry,
-      lz: ent.z - rz,
-      rx: ent.x + rx,
-      ry: ent.y + ry,
-      rz: ent.z + rz,
-      age: 0
-    });
-  }
+  stepContrails(ent, dt);
 
   // --- SHARED HEIGHTFIELD + STRUCTURE COLLISION ---
   const terrainY = getTerrainHeight(ent.x, ent.z);

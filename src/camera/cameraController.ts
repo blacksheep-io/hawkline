@@ -13,6 +13,7 @@ import {
 import type { CameraFrameParams } from '../renderer';
 import { getTerrainHeight } from '../terrain/worldTerrain';
 import type { AircraftEntity } from '../physics/flightPhysics';
+import { AIRFRAME_MOUNTS } from '../aircraft/airframeMounts';
 
 export type CameraMode = 'behind' | 'above' | 'cockpit';
 
@@ -116,8 +117,15 @@ export class CameraController {
     this.smoothRoll = wrapAngle(this.smoothRoll + wrapAngle(targetCamRoll - this.smoothRoll) * Math.min(1, dt * 7.0));
 
     const fwd = forwardFromYawPitch(this.smoothYaw, this.smoothPitch);
-    const camDist = this.mode === 'above' ? 38 : target.phase === 'carrier_ready' || target.phase === 'carrier_roll' ? 21 : 25;
-    const camHeight = this.mode === 'above' ? 34 : target.phase === 'carrier_ready' || target.phase === 'carrier_roll' ? 5.4 : 6.2;
+    const above = this.mode === 'above';
+    const onDeck = target.phase === 'carrier_ready' || target.phase === 'carrier_roll';
+    const baseDist = above ? 38 : onDeck ? 21 : 25;
+    const baseHeight = above ? 34 : onDeck ? 5.4 : 6.2;
+    const halfSpan = AIRFRAME_MOUNTS[target.spec.id].tipX;
+    const horizontalFovScale = Math.tan(degToRad(this.currentFovDeg) * 0.5) * aspect;
+    const maxWidthFraction = onDeck ? 0.59 : 0.46;
+    const camDist = Math.max(baseDist, halfSpan / (horizontalFovScale * maxWidthFraction) + 2);
+    const camHeight = baseHeight * camDist / baseDist;
 
     const desiredX = ix - fwd.x * camDist + shakeX;
     const desiredZ = iz - fwd.z * camDist;
@@ -139,12 +147,29 @@ export class CameraController {
   }
 
   /** Updates a cinematic showcase camera around a stationary hangar jet or bridge flyby. */
-  updateShowcase(target: Vec3, orbitAngle: number, radius: number, height: number, aspect: number): CameraFrameParams {
-    this.currentFovDeg = 54;
-    this.pos.x = target.x + Math.sin(orbitAngle) * radius;
-    this.pos.z = target.z + Math.cos(orbitAngle) * radius;
-    this.pos.y = Math.max(target.y + height, getTerrainHeight(this.pos.x, this.pos.z) + 5);
-    this.buildBasisAndMatrices(this.pos, target, 0, aspect);
+  updateShowcase(target: Vec3, orbitAngle: number, view: 'hangar' | 'menu', aspect: number): CameraFrameParams {
+    const portrait = aspect < 1;
+    const hangar = view === 'hangar';
+    const centerX = portrait ? 0.50 : hangar ? 0.32 : 0.70;
+    const centerY = portrait ? (hangar ? 0.32 : 0.44) : 0.48;
+    this.currentFovDeg = 43;
+    const tangent = Math.tan(degToRad(this.currentFovDeg) / 2);
+    const viewWidth = hangar ? (portrait ? 13 : 24) : (portrait ? 16 : 30);
+    const distance = Math.max(14, viewWidth / (2 * tangent * aspect));
+    const elevation = hangar ? 0.17 : 0.07;
+    const sin = Math.sin(orbitAngle), cos = Math.cos(orbitAngle);
+    const rise = Math.sin(elevation), run = Math.cos(elevation);
+    const slide = (0.5 - centerX) * 2 * distance * tangent * aspect;
+    const lift = (centerY - 0.5) * 2 * distance * tangent;
+    const look = {
+      x: target.x + slide * cos - lift * sin * rise,
+      y: target.y + lift * run,
+      z: target.z - slide * sin - lift * cos * rise
+    };
+    this.pos.x = look.x + sin * distance * run;
+    this.pos.z = look.z + cos * distance * run;
+    this.pos.y = look.y + distance * rise;
+    this.buildBasisAndMatrices(this.pos, look, 0, aspect);
     return this.pack(aspect);
   }
 

@@ -9,7 +9,11 @@ import { fetchLeaderboard, isSupabaseConfigured } from '../networking/supabaseCl
 import { getPilotRank, PILOT_RANKS, xpNeededForLevel } from '../persistence/saveStore';
 import type { AssistMode } from '../physics/flightPhysics';
 import type { QualityPreset, WeatherPreset } from '../renderer';
-import { PIXEL_ICONS, pixelLogoSvg } from './pixelIcons';
+import { MENU_ICONS, PIXEL_ICONS, pixelLogoSvg, squadronMark } from './pixelIcons';
+
+const htmlEntities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+const escapeText = (value: string) => value.replace(/[&<>"']/g, char => htmlEntities[char]);
+const keyLabel = (code: string) => escapeText(code.replace(/^(Key|Digit)/, '').replace(/^(Shift|Control|Alt)(Left|Right)$/, '$1').toUpperCase());
 
 const LOADING_TIPS = [
   'Fly low through the eastern canyon pass to break an enemy missile lock.',
@@ -37,6 +41,7 @@ export class GameUi {
   private activeModal: ActiveModal = 'none';
   private selectedLobbyMode: GameModeId = 'dogfight';
   private roomCodeInput = '';
+  private hangarTab: 'airframe' | 'loadout' = 'airframe';
   private intelTab: 'keys' | 'pad' | 'touch' = 'keys';
   private profileTab: 'overview' | 'ranks' | 'history' | 'leaderboard' = 'overview';
   private rebindTarget: keyof KeyBindings | null = null;
@@ -46,6 +51,7 @@ export class GameUi {
 
   // Persistent HUD DOM references for fast zero-rebuild updates
   private hudBuilt = false;
+  private lastHudUpdate = -Infinity;
   private hudEl!: HTMLElement;
   private hudScoreEl!: HTMLElement;
   private hudBannerEl!: HTMLElement;
@@ -121,48 +127,38 @@ export class GameUi {
     const jet = AIRCRAFT_SPECS[p.selectedJet] ?? AIRCRAFT_SPECS[0];
     const storageNotice = this.engine.saveStore.storageAvailable
       ? ''
-      : '<span class="hl-badge" style="border-color:#ff7a1f;color:#ff7a1f">MEMORY SAVE (FILE:// STORAGE RESTRICTED)</span>';
+      : '<span class="storage-notice">Progress lasts for this session.</span>';
 
     this.root.innerHTML = `
-      <div class="hl-overlay-screen">
-        <div class="hl-topbar">
-          <div class="hl-panel hl-pilot-chip">
-            <span>${p.callsign}</span>
-            <span style="color:#38d9ff">${rank.title}</span>
-            <span>LVL ${p.level}</span>
-            <span class="cr">$${p.credits}</span>
-          </div>
-          <div style="display:flex;gap:8px;align-items:center">
-            ${storageNotice}
-            <button class="hl-btn hud-btn-sm" id="btn-intel-main">CONTROLS INTEL</button>
-          </div>
+      <main class="deck-screen">
+        <header class="deck-header">
+          <div class="deck-station">${squadronMark}<span>FLIGHT DECK</span></div>
+          <button id="btn-profile" class="deck-profile" aria-label="Pilot record, ${rank.title}, level ${p.level}, ${p.credits} credits">
+            ${MENU_ICONS.rank}<span class="pilot-name">${escapeText(p.callsign)}</span><b>LVL ${p.level}</b><span class="credit">$ ${p.credits}</span>
+          </button>
+        </header>
+        <div class="deck-main">
+          <div class="deck-title"><h1>${pixelLogoSvg()}</h1><div class="deck-subtitle"><i></i>AIR DOMINANCE<i></i></div></div>
+          <nav class="deck-actions" aria-label="Flight deck">
+            <button id="btn-play" class="deck-action launch-action">${MENU_ICONS.sortie}<span>MULTIPLAYER</span>${MENU_ICONS.arrow}</button>
+            <button id="btn-practice" class="deck-action">${MENU_ICONS.practice}<span>PRACTICE</span>${MENU_ICONS.arrow}</button>
+            <button id="btn-hangar" class="deck-action">${MENU_ICONS.hangar}<span>HANGAR</span>${MENU_ICONS.arrow}</button>
+            <button id="btn-settings" class="deck-action">${MENU_ICONS.settings}<span>SETTINGS</span>${MENU_ICONS.arrow}</button>
+          </nav>
         </div>
-
-        <div class="hl-center-hero">
-          ${pixelLogoSvg()}
-          <div class="hl-tagline">OWN THE SKIES. BREAK THE FORMATION.</div>
-          <div style="font-size:11px;color:#9cb2c4">ACTIVE AIRFRAME: <b style="color:#ffd23f">${jet.name}</b> · ${jet.role}</div>
-        </div>
-
-        <div class="hl-menu-stack">
-          <button class="hl-btn hl-btn-primary" id="btn-play">SORTIE LOBBY / PLAY</button>
-          <div class="hl-row">
-            <button class="hl-btn" id="btn-practice">QUICK PRACTICE</button>
-            <button class="hl-btn" id="btn-tutorial">TUTORIAL</button>
-          </div>
-          <div class="hl-row">
-            <button class="hl-btn" id="btn-hangar">3D HANGAR</button>
-            <button class="hl-btn" id="btn-profile">PILOT & RANKS</button>
-          </div>
-          <button class="hl-btn" id="btn-settings">SETTINGS & CONTROLS</button>
-        </div>
-      </div>
+        <aside class="deck-airframe"><span class="airframe-caption">ACTIVE AIRCRAFT</span><b>${jet.name}</b><span>${jet.role}</span></aside>
+        <footer class="deck-footer">
+          <div><button id="btn-tutorial">${MENU_ICONS.sortie} FLIGHT SCHOOL</button><button id="btn-intel-main">${MENU_ICONS.manual} CONTROLS</button></div>
+          ${storageNotice}
+        </footer>
+      </main>
     `;
 
     this.bind('btn-play', () => this.openModal('lobby'));
     this.bind('btn-practice', () => this.launchMode('practice'));
     this.bind('btn-tutorial', () => this.launchMode('tutorial'));
     this.bind('btn-hangar', () => {
+      this.hangarTab = 'airframe';
       this.engine.enterHangar();
       this.openModal('hangar');
     });
@@ -182,6 +178,7 @@ export class GameUi {
   }
 
   private openModal(modal: ActiveModal): void {
+    this.hudBuilt = false;
     this.activeModal = modal;
     if (modal === 'lobby') this.renderLobbyModal();
     else if (modal === 'hangar') this.renderHangarModal();
@@ -214,7 +211,7 @@ export class GameUi {
         title: '8v8 TEAM DOGFIGHT',
         badge: mpConfigured ? 'ONLINE / AI' : 'OFFLINE AI SKIRMISH',
         desc: 'Two teams · 75 kills · 5:00 timer',
-        brief: 'Launch from CVN-07 HAWKLINE with 7 allied wingmen against 8 hostile Crimson jets. First squadron to 75 eliminations or highest score at 0:00 wins.'
+        brief: mpConfigured ? 'Join a squadron in the public room or enter a code to fly with friends. AI wingmen fill open seats. First team to 75 wins.' : 'Fly from the carrier with seven AI wingmen against the opposing squadron. First team to 75 wins.'
       },
       {
         id: 'raid',
@@ -314,20 +311,25 @@ export class GameUi {
           </div>
 
           ${
-            mpConfigured
-              ? `<div class="hl-row" style="align-items:center">
-                  <input id="inp-room" placeholder="OPTIONAL ROOM CODE" value="${this.roomCodeInput}" style="padding:9px;background:#07131e;color:#fff;border:2px solid #3b6f84;font-family:inherit" />
-                  <span class="hl-badge">WS SERVER CONFIGURED</span>
+            current.id !== 'dogfight' ? '' : mpConfigured
+              ? `<div class="room-select">
+                  <label for="inp-room">ROOM CODE</label>
+                  <input id="inp-room" maxlength="16" autocomplete="off" placeholder="PUBLIC" value="${escapeText(this.roomCodeInput)}" />
                 </div>`
-              : `<div style="font-size:11px;color:#9cb2c4">ONLINE MULTIPLAYER: <span style="color:#ff9a1f">OFFLINE STANDALONE EDITION</span> (Start <code>npm run server</code> & set <code>VITE_MULTIPLAYER_WS_URL</code> for live PvP rooms)</div>`
+              : `<div class="hl-badge">OFFLINE · AI SQUADRONS</div>`
           }
 
-          <button class="hl-btn hl-btn-primary" id="btn-launch-sortie">LAUNCH FROM CARRIER DECK</button>
+          <button class="hl-btn hl-btn-primary" id="btn-launch-sortie">${current.id === 'dogfight' && mpConfigured ? 'JOIN SQUADRON' : 'LAUNCH SORTIE'}</button>
         </div>
       </div>
     `;
 
-    this.bind('btn-back-main', () => this.showMainMenu());
+    this.bind('btn-back-main', () => {
+      if (this.engine.screen === 'hangar') this.engine.startMenuAttract();
+      this.showMainMenu();
+    });
+    const roomField = this.root.querySelector<HTMLInputElement>('#inp-room');
+    if (roomField) roomField.oninput = () => { this.roomCodeInput = roomField.value; };
     this.root.querySelectorAll<HTMLElement>('[data-mode]').forEach((el) => {
       el.onclick = () => {
         this.playClick();
@@ -361,9 +363,9 @@ export class GameUi {
 
   private renderHangarModal(): void {
     const p = this.engine.saveStore.profile;
-    const spec = AIRCRAFT_SPECS[p.selectedJet] ?? AIRCRAFT_SPECS[0];
+    const spec = this.engine.player.spec;
     const owned = p.ownedJets[spec.index];
-    const curLiv = p.liveries[spec.index] ?? 0;
+    const curLiv = this.engine.player.liveryIndex;
 
     const statBar = (label: string, val: number) => `
       <div class="hl-stat-row">
@@ -376,25 +378,30 @@ export class GameUi {
     const allStreaks: StreakId[] = ['shield', 'drone', 'repair', 'jammer'];
 
     this.root.innerHTML = `
-      <div class="hl-overlay-screen" style="background:linear-gradient(180deg, rgba(6,16,26,0.75) 0%, rgba(6,16,26,0) 45%, rgba(6,16,26,0.92) 100%)">
+      <div class="hl-overlay-screen hangar-screen">
         <div class="hl-topbar">
           <div class="hl-panel hl-pilot-chip">
-            <span>3D HANGAR DECK</span>
-            <span style="color:#ffd23f">CREDITS $${p.credits}</span>
+            ${MENU_ICONS.hangar}<span>HANGAR</span>
+            <span class="credit">$${p.credits}</span>
             <span>LVL ${p.level}</span>
           </div>
           <div style="display:flex;gap:8px">
-            <button class="hl-btn hud-btn-sm" id="btn-rot-l">ROTATE &lt;</button>
-            <button class="hl-btn hud-btn-sm" id="btn-rot-r">ROTATE &gt;</button>
+            <button class="hl-btn hud-btn-sm" aria-label="Rotate aircraft left" id="btn-rot-l">&lt;</button>
+            <button class="hl-btn hud-btn-sm" aria-label="Rotate aircraft right" id="btn-rot-r">&gt;</button>
             <button class="hl-btn hud-btn-sm" id="btn-hangar-back">DONE</button>
           </div>
         </div>
 
+        <div class="hangar-callout"><strong>${spec.name}</strong><span>${spec.role}</span></div>
         <div class="hl-panel hl-hangar-layout">
-          <div style="display:flex;flex-direction:column;gap:8px">
+          <div class="hl-row hangar-tabs">
+            <button class="hl-btn hud-btn-sm ${this.hangarTab === 'airframe' ? 'hl-btn-active' : ''}" id="btn-hangar-airframe">AIRFRAME</button>
+            <button class="hl-btn hud-btn-sm ${this.hangarTab === 'loadout' ? 'hl-btn-active' : ''}" id="btn-hangar-loadout">LOADOUT</button>
+          </div>
+          <div class="hangar-page" ${this.hangarTab === 'airframe' ? '' : 'hidden'}>
             <div class="hl-row">
               ${AIRCRAFT_SPECS.map((a) => {
-                const isSel = a.index === p.selectedJet;
+                const isSel = a.index === spec.index;
                 const isOwned = p.ownedJets[a.index];
                 return `<button class="hl-btn hud-btn-sm ${isSel ? 'hl-btn-active' : ''}" data-jet="${a.index}">
                   ${a.name}<br><small>${isOwned ? (isSel ? 'EQUIPPED' : 'OWNED') : `$${a.unlockCost} · LVL ${a.unlockLevel}`}</small>
@@ -402,7 +409,6 @@ export class GameUi {
               }).join('')}
             </div>
 
-            <div style="font-size:15px;color:#ffd23f">${spec.name} <small style="color:#38d9ff;font-size:11px">— ${spec.role}</small></div>
             <div style="font-size:11px;color:#9cb2c4;line-height:1.4">${spec.description}</div>
 
             ${statBar('TOP SPEED', spec.uiStats.speed)}
@@ -419,7 +425,7 @@ export class GameUi {
             </div>
           </div>
 
-          <div style="display:flex;flex-direction:column;justify-content:space-between;gap:10px">
+          <div class="hangar-page" ${this.hangarTab === 'loadout' ? '' : 'hidden'}>
             <div>
               <div style="font-size:12px;color:#38d9ff;margin-bottom:6px">KILL-STREAK ABILITY LOADOUT</div>
               ${([0, 1] as const)
@@ -445,16 +451,18 @@ export class GameUi {
               </div>
             </div>
 
+          </div>
             ${
               owned
                 ? `<button class="hl-btn hl-btn-primary" id="btn-hangar-fly">DEPLOY ${spec.name}</button>`
                 : `<button class="hl-btn hl-btn-primary" id="btn-buy-jet">UNLOCK ${spec.name} ($${spec.unlockCost} · REQ LVL ${spec.unlockLevel})</button>`
             }
-          </div>
         </div>
       </div>
     `;
 
+    this.bind('btn-hangar-airframe', () => { this.hangarTab = 'airframe'; this.renderHangarModal(); });
+    this.bind('btn-hangar-loadout', () => { this.hangarTab = 'loadout'; this.renderHangarModal(); });
     this.bind('btn-rot-l', () => {
       this.engine.hangarOrbitAngle -= 0.6;
     });
@@ -476,9 +484,8 @@ export class GameUi {
           this.engine.saveStore.save();
           this.engine.refreshHangarPreview();
         } else {
-          // Temporarily preview locked jet in 3D hangar
           this.engine.player.spec = AIRCRAFT_SPECS[idx] ?? AIRCRAFT_SPECS[0];
-          p.selectedJet = idx;
+          this.engine.player.liveryIndex = p.liveries[idx] ?? 0;
         }
         this.renderHangarModal();
       };
@@ -487,9 +494,12 @@ export class GameUi {
     this.root.querySelectorAll<HTMLElement>('[data-liv]').forEach((el) => {
       el.onclick = () => {
         this.playClick();
-        p.liveries[p.selectedJet] = Number(el.dataset.liv);
-        this.engine.saveStore.save();
-        this.engine.refreshHangarPreview();
+        const paint = Number(el.dataset.liv);
+        this.engine.player.liveryIndex = paint;
+        if (owned) {
+          p.liveries[spec.index] = paint;
+          this.engine.saveStore.save();
+        }
         this.renderHangarModal();
       };
     });
@@ -513,6 +523,7 @@ export class GameUi {
           p.credits -= spec.unlockCost;
           p.ownedJets[spec.index] = true;
           p.selectedJet = spec.index;
+          p.liveries[spec.index] = curLiv;
           this.engine.saveStore.save();
           this.engine.refreshHangarPreview();
           this.renderHangarModal();
@@ -522,19 +533,6 @@ export class GameUi {
       };
     }
 
-    // Ensure if player navigated out without owning previewed jet, revert to owned jet
-    if (!p.ownedJets[p.selectedJet]) {
-      const doneBtn = document.getElementById('btn-hangar-back');
-      if (doneBtn) {
-        doneBtn.onclick = () => {
-          this.playClick();
-          p.selectedJet = p.ownedJets.findIndex(Boolean);
-          if (p.selectedJet < 0) p.selectedJet = 0;
-          this.engine.startMenuAttract();
-          this.showMainMenu();
-        };
-      }
-    }
   }
 
   private renderProfileModal(): void {
@@ -546,7 +544,7 @@ export class GameUi {
     if (this.profileTab === 'overview') {
       bodyHtml = `
         <div class="hl-row" style="align-items:center">
-          <input id="inp-callsign" value="${p.callsign}" maxlength="12" style="padding:8px;background:#07131e;color:#fff;border:2px solid #3b6f84;font-family:inherit" />
+          <input id="inp-callsign" aria-label="Pilot callsign" value="${escapeText(p.callsign)}" maxlength="12" style="padding:8px;background:#07131e;color:#fff;border:2px solid #3b6f84;font-family:inherit" />
           <button class="hl-btn hud-btn-sm" id="btn-save-cs">UPDATE CALLSIGN</button>
         </div>
         <div class="hl-panel" style="padding:10px;font-size:12px;line-height:1.6">
@@ -650,7 +648,7 @@ export class GameUi {
           <tbody>
             ${res.entries
               .map(
-                (e, i) => `<tr><td>${i + 1}</td><td>${e.callsign}</td><td>${e.level}</td><td>${e.kills}</td><td>${e.wins}</td></tr>`
+                (e, i) => `<tr><td>${i + 1}</td><td>${escapeText(e.callsign)}</td><td>${e.level}</td><td>${e.kills}</td><td>${e.wins}</td></tr>`
               )
               .join('')}
           </tbody>
@@ -714,7 +712,7 @@ export class GameUi {
 
           <div class="hl-row">
             <div style="flex:1">
-              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">RETRO RENDER QUALITY</div>
+              <div style="font-size:11px;color:#9cb2c4;margin-bottom:4px">PIXEL DENSITY</div>
               <div class="hl-row">
                 ${(['auto', 'high', 'low'] as QualityPreset[])
                   .map(
@@ -933,7 +931,8 @@ export class GameUi {
             <tr><td>STEER & CLIMB</td><td>Drag left/right/up/down anywhere on sky/ocean</td></tr>
             <tr><td>MULTI-TOUCH COMBAT</td><td>Steer with left thumb while holding Gun, Boost, or Missile with right thumb</td></tr>
             <tr><td>SNAP ROLL / EVADE</td><td>Tap Roll button or tap upper sky when missile rings meet</td></tr>
-            <tr><td>CAMERA / STREAKS</td><td>Tap Eye icon (bottom left) · Tap orange ability icons (left edge)</td></tr>
+            <tr><td>VIEW / TARGET</td><td>Tap the eye to change view. Tap the crosshair to cycle targets.</td></tr>
+            <tr><td>STREAKS</td><td>Tap an ability on the left edge when it lights up.</td></tr>
           </tbody>
         </table>
       `;
@@ -1051,13 +1050,16 @@ export class GameUi {
 
   private buildHudDom(): void {
     const s = this.engine.saveStore.profile.streakSlots;
+    const profile = this.engine.saveStore.profile;
+    const binds = profile.settings.bindings;
+    const spec = AIRCRAFT_SPECS[profile.selectedJet] ?? AIRCRAFT_SPECS[0];
     const iconForStreak = (id: string) => PIXEL_ICONS[id as StreakId] ?? PIXEL_ICONS.shield;
 
     this.root.innerHTML = `
       <div id="hud-layer">
         <div id="hud-score" class="hl-panel hud-score-pill"></div>
         <div class="hud-top-right">
-          <button class="hl-btn hud-btn-sm" id="hud-btn-cam">CAM</button>
+          <button class="hl-btn hud-btn-sm" id="hud-btn-cam" aria-label="Change camera">CAM</button>
           <button class="hl-btn hud-btn-sm" id="hud-btn-intel">INTEL</button>
           <button class="hl-btn hud-btn-sm" id="hud-btn-menu">MENU</button>
         </div>
@@ -1067,8 +1069,9 @@ export class GameUi {
 
         <div class="hud-center-banner">
           <div id="hud-takeoff" class="hl-panel hud-takeoff-box" hidden>
-            <div style="font-size:18px;color:#eef4f8">TAKE OFF</div>
-            <div style="font-size:11px;color:#ffd23f">HOLD ACCEL [SHIFT / FLAME]</div>
+            <b>TAKE OFF</b>
+            <span class="takeoff-key">HOLD ${keyLabel(binds.boost)}</span>
+            <span class="takeoff-touch">HOLD BOOST ${PIXEL_ICONS.boost}</span>
             <div class="hud-takeoff-blocks"><i></i><i></i><i></i></div>
           </div>
           <div id="hud-banner" style="font-size:22px;color:#ffd23f;text-shadow:3px 3px 0 #000"></div>
@@ -1098,20 +1101,24 @@ export class GameUi {
         <!-- Desktop Bottom Right Hints -->
         <div class="hud-desktop-right">
           <div class="hl-panel" style="padding:6px 10px;font-size:10px;line-height:1.5;text-align:right">
-            <div>SPACE GUN · F MISSILE · Q ROLL</div>
-            <div>C CAMERA · TAB TARGET · X EJECT</div>
+            <div>${keyLabel(binds.cannon)} GUN · ${keyLabel(binds.missile)} MISSILE · ${keyLabel(binds.roll)} ROLL</div>
+            <div>${keyLabel(binds.camera)} CAMERA · ${keyLabel(binds.target)} TARGET · ${keyLabel(binds.eject)} EJECT</div>
           </div>
         </div>
 
         <!-- Mobile Left Streaks -->
         <div class="hud-mobile-streaks">
-          <button class="hud-circle-btn" id="m-st-0" style="width:46px;height:46px">${iconForStreak(s[0])}<span class="cnt">1</span></button>
-          <button class="hud-circle-btn" id="m-st-1" style="width:46px;height:46px">${iconForStreak(s[1])}<span class="cnt">2</span></button>
+          <button class="hud-circle-btn" id="m-st-0" aria-label="${STREAK_CATALOG[s[0]].name}">${iconForStreak(s[0])}<span class="cnt">1</span></button>
+          <button class="hud-circle-btn" id="m-st-1" aria-label="${STREAK_CATALOG[s[1]].name}">${iconForStreak(s[1])}<span class="cnt">2</span></button>
         </div>
 
         <!-- Mobile Camera + Health -->
         <div class="hud-mobile-cam">
-          <button class="hud-circle-btn" id="m-btn-cam">${PIXEL_ICONS.eye}</button>
+          <button class="hud-circle-btn" id="m-btn-cam" aria-label="Change camera">${PIXEL_ICONS.eye}</button>
+          <button class="hud-circle-btn" id="m-btn-lock" aria-label="Cycle target">${MENU_ICONS.practice}</button>
+        </div>
+        <div class="hud-stick-guide" id="m-stick" aria-hidden="true"><i></i></div>
+        <div class="hud-mobile-health">
           <div class="hl-panel hud-hp-mini">
             ${PIXEL_ICONS.health}
             <div class="hud-seg-row" id="m-hp-segs">${'<i></i>'.repeat(6)}</div>
@@ -1120,10 +1127,10 @@ export class GameUi {
 
         <!-- Mobile 4-Button Multitouch Combat Cluster -->
         <div class="hud-mobile-cluster">
-          <button class="hud-circle-btn" id="m-btn-msl">${PIXEL_ICONS.missile}<div class="hud-seg-row" id="m-msl-segs" style="position:absolute;bottom:-7px">${'<i></i>'.repeat(6)}</div></button>
-          <button class="hud-circle-btn" id="m-btn-boost">${PIXEL_ICONS.boost}</button>
-          <button class="hud-circle-btn" id="m-btn-gun">${PIXEL_ICONS.cannon}<span class="cnt" id="m-ammo">300</span></button>
-          <button class="hud-circle-btn" id="m-btn-roll">${PIXEL_ICONS.roll}</button>
+          <button class="hud-circle-btn" id="m-btn-msl" aria-label="Launch missile">${PIXEL_ICONS.missile}<span class="hud-seg-row" id="m-msl-segs">${'<i></i>'.repeat(spec.maxMissiles)}</span></button>
+          <button class="hud-circle-btn" id="m-btn-boost" aria-label="Hold boost">${PIXEL_ICONS.boost}</button>
+          <button class="hud-circle-btn" id="m-btn-gun" aria-label="Fire cannon">${PIXEL_ICONS.cannon}<span class="cnt" id="m-ammo">300</span></button>
+          <button class="hud-circle-btn" id="m-btn-roll" aria-label="Snap roll">${PIXEL_ICONS.roll}</button>
         </div>
 
         <!-- Mobile Bottom Telemetry Bar -->
@@ -1132,7 +1139,7 @@ export class GameUi {
           <span>${PIXEL_ICONS.altitude} <b id="m-alt">0</b></span>
           <span style="margin-left:auto;display:flex;align-items:center;gap:5px">
             ${PIXEL_ICONS.boost}
-            <div class="hud-seg-row" id="m-boost-segs">${'<i></i>'.repeat(8)}</div>
+            <span class="hud-seg-row" id="m-boost-segs">${'<i></i>'.repeat(8)}</span>
           </span>
         </div>
       </div>
@@ -1168,6 +1175,7 @@ export class GameUi {
 
     this.bind('hud-btn-cam', () => this.engine.input.triggerCamera());
     this.bind('m-btn-cam', () => this.engine.input.triggerCamera());
+    this.bind('m-btn-lock', () => this.engine.input.triggerTarget());
     this.bind('hud-btn-menu', () => {
       this.engine.togglePause();
       this.openModal('pause');
@@ -1184,19 +1192,26 @@ export class GameUi {
     const bindHold = (id: string, btn: 'cannon' | 'missile' | 'boost' | 'roll') => {
       const el = document.getElementById(id);
       if (!el) return;
+      let pointer: number | null = null;
       el.addEventListener('pointerdown', (e) => {
+        if (pointer !== null || e.button !== 0) return;
+        pointer = e.pointerId;
+        el.setPointerCapture(pointer);
         e.preventDefault();
         e.stopPropagation();
         this.engine.audio.unlock();
         this.engine.input.setTouchButton(btn, true);
+        el.classList.add('held');
       });
-      const up = (e: Event) => {
-        e.preventDefault();
+      const up = (e: PointerEvent) => {
+        if (e.pointerId !== pointer) return;
+        pointer = null;
         this.engine.input.setTouchButton(btn, false);
+        el.classList.remove('held');
       };
       el.addEventListener('pointerup', up);
       el.addEventListener('pointercancel', up);
-      el.addEventListener('pointerleave', up);
+      el.addEventListener('lostpointercapture', up);
     };
     bindHold('m-btn-gun', 'cannon');
     bindHold('m-btn-msl', 'missile');
@@ -1204,6 +1219,7 @@ export class GameUi {
     bindHold('m-btn-roll', 'roll');
 
     this.hudBuilt = true;
+    this.lastHudUpdate = -Infinity;
   }
 
   updateHud(snap: HudSnapshot): void {
@@ -1219,6 +1235,10 @@ export class GameUi {
       this.activeModal = 'none';
       this.buildHudDom();
     }
+    // Canvas targeting tracks every frame. Text and segmented instruments need fewer DOM updates.
+    const now = performance.now();
+    if (now - this.lastHudUpdate < 50) return;
+    this.lastHudUpdate = now;
 
     const p = snap.player;
     const tSec = Math.max(0, Math.floor(snap.timeRemaining));
@@ -1306,14 +1326,14 @@ export class GameUi {
         if (sp) sp.textContent = label;
       }
       if (mBtn) {
-        mBtn.style.borderColor = ready ? '#ffb703' : '#3b6f84';
+        mBtn.classList.toggle('ability-ready', ready);
       }
     });
 
     // Kill feed
     this.hudKillFeedEl.innerHTML = snap.killFeed
       .map(
-        (k) => `<div class="hud-killfeed-item"><span style="color:${k.killerTeam === 0 ? '#5aa9ff' : '#ff493b'}">${k.killer}</span> [${k.weapon}] <span style="color:${k.victimTeam === 0 ? '#5aa9ff' : '#ff493b'}">${k.victim}</span></div>`
+        (k) => `<div class="hud-killfeed-item"><span style="color:${k.killerTeam === 0 ? '#5aa9ff' : '#ff493b'}">${escapeText(k.killer)}</span> [${escapeText(k.weapon)}] <span style="color:${k.victimTeam === 0 ? '#5aa9ff' : '#ff493b'}">${escapeText(k.victim)}</span></div>`
       )
       .join('');
 

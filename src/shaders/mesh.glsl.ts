@@ -1,23 +1,24 @@
 export const MESH_VERT = `#version 300 es
 precision highp float;
 
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNormal;
-layout(location = 2) in vec4 aColor;
+in vec3 position;
+in vec3 normal;
+in vec4 color;
 
-uniform mat4 uModel;
-uniform mat4 uViewProj;
+uniform mat4 modelMatrix;
+uniform mat4 viewMatrix;
+uniform mat4 projectionMatrix;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec4 vColor;
 
 void main() {
-  vec4 worldPos = uModel * vec4(aPos, 1.0);
+  vec4 worldPos = modelMatrix * vec4(position, 1.0);
   vWorldPos = worldPos.xyz;
-  vNormal = normalize(mat3(uModel) * aNormal);
-  vColor = aColor;
-  gl_Position = uViewProj * worldPos;
+  vNormal = normalize(mat3(modelMatrix) * normal);
+  vColor = color;
+  gl_Position = projectionMatrix * viewMatrix * worldPos;
 }
 `;
 
@@ -82,8 +83,30 @@ void main() {
   vec3 H = normalize(L + V);
   float spec = pow(max(dot(N, H), 0.0), 18.0) * 0.22;
 
-  float ao = clamp(vColor.a, 0.25, 1.0);
-  vec3 lit = vColor.rgb * (ambient * 0.62 + uSunColor * steppedDiff * 0.85) * ao + uSunColor * spec;
+  bool terrain = vColor.a < 0.;
+  float ao = terrain ? 1. : clamp(vColor.a, .35, 1.);
+  vec3 base = vColor.rgb;
+  if (terrain) {
+    // Clumps of vegetation and warm basalt strata are locked to world-space.
+    // Fade high frequencies past their screen-space sampling limit.
+    vec2 p = vWorldPos.xz;
+    float footprint = max(length(dFdx(p)), length(dFdy(p)));
+    vec2 cell = floor(p / 8.);
+    vec3 h = fract(vec3(cell.xyx) * .1031);
+    h += dot(h, h.yzx + 33.33);
+    float spot = fract((h.x + h.y) * h.z);
+    float cover = sin(p.x * .033 + sin(p.y * .041)) + sin(p.y * .054 + p.x * .027);
+    float grain = (step(.72, spot) * .13 - .04) * (1. - smoothstep(3., 11., footprint));
+    float grove = step(.22, cover + grain) - .5;
+    grain += grove * .13 * (1. - smoothstep(18.,52., footprint));
+    base *= 1. + grain;
+    if (N.y < .77) base *= .91 + .09 * step(.42, fract(vWorldPos.y * .12 + cover * .06));
+    if (vWorldPos.y < 7. + cover * .7 && N.y > .6) base = vec3(.95,.85,.64) * (1. + grain * .6);
+    spec = 0.;
+  }
+  vec3 lit = base * (ambient * .69 + uSunColor * steppedDiff * .79 + vec3(.08,.077,.085)) * ao + uSunColor * spec;
+  // Painted airframes keep readable wing and tail markings under the dusk sky.
+  if (vColor.a > 1.05) lit = max(lit, base * vec3(.66, .63, .62));
 
   // Shield & damage hit flash feedback
   if (uShieldAmount > 0.01) {

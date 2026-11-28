@@ -49,7 +49,7 @@ export function buildCarrierGeometry(): MeshGeometryData {
   const g = new VoxelGrid();
   const hull = 0x36414f;
   const hullDark = 0x222933;
-  const deck = 0x2c323b;
+  const deck = 0x515965;
   const stripeWhite = 0xebeff2;
   const hazardYellow = 0xffb703;
   const hazardBlack = 0x16191f;
@@ -65,11 +65,11 @@ export function buildCarrierGeometry(): MeshGeometryData {
   // Waterline red boot-top
   g.fillBox(-9, 0, -28, 9, 0, 42, 0x8d2b24);
 
-  // Flight deck overhang (y = 4..5) -> scaled by voxelSize 2.8 => top at y ≈ 14.0
+  // Flight deck overhang. Keep the launch lane flush with the flight physics surface.
   for (let z = -43; z <= 43; z++) {
     const leftW = z < -30 ? Math.max(4, 11 - Math.round((-30 - z) * 0.5)) : 12;
     const rightW = z < -30 ? Math.max(4, 10 - Math.round((-30 - z) * 0.45)) : 10;
-    g.fillBox(-leftW, 4, z, rightW, 4, z, deck);
+    g.fillBox(-leftW, 4, z, rightW, 4, z, z % 13 === 0 ? 0x49515c : deck);
     // Deck edge hazard markings
     if (z % 2 === 0) {
       g.set(-leftW, 4, z, hazardYellow);
@@ -80,10 +80,7 @@ export function buildCarrierGeometry(): MeshGeometryData {
     }
   }
 
-  // Runway centerline dashes & threshold lights
-  for (let z = -38; z <= 38; z += 4) {
-    g.fillBox(0, 4, z, 0, 4, z + 1, stripeWhite);
-  }
+  // Amber lights along both sides of the bow and stern.
   g.setSym(5, 4, -40, deckLight, true);
   g.setSym(6, 4, 41, deckLight, true);
 
@@ -94,16 +91,60 @@ export function buildCarrierGeometry(): MeshGeometryData {
   g.fillBox(8, 14, 0, 8, 18, 1, hullDark); // Radar mast
   g.fillBox(7, 17, 0, 9, 17, 0, stripeWhite);
   g.set(8, 19, 0, 0xff493b, true); // Mast beacon
+  for (const z of [-4, 0, 4, 8]) g.set(7, 9, z, 0x85b7c9, true);
+  g.fillBox(7, 9, 10, 9, 9, 10, 0x85b7c9, true);
+  g.set(10, 9, 10, 0x485e75);
+  g.fillBox(8, 5, 10, 9, 6, 10, 0x374655);
+  g.set(10, 7, 10, deckLight, true);
+  g.fillBox(6, 10, -5, 10, 10, 9, 0x36414f);
+  g.fillBox(6, 13, -3, 10, 13, 5, 0x77868c);
+  g.fillBox(8, 15, 3, 8, 17, 3, 0x394450);
+  g.fillBox(6, 17, 3, 10, 17, 3, 0x8997a0);
 
-  // Parked deck jets & crew tractor on port apron
-  g.fillBox(-9, 5, 16, -7, 5, 22, 0x5c7da3);
-  g.set(-8, 6, 18, 0x45d6ff);
-  g.fillBox(-9, 5, 28, -7, 5, 34, 0x5c7da3);
-  g.set(-8, 6, 30, 0x45d6ff);
-  g.fillBox(5, 5, -20, 6, 6, -18, 0xe8b024); // Deck tractor
+  // The upper face of y=4 sits at (4 + 0.5 + 0.5) * 2.8 = 14 m.
+  const hullMesh = g.buildMesh(2.8, [0, 0.5, 0]);
+  const paint: number[] = [];
+  const paintIndices: number[] = [];
+  const baseIndex = hullMesh.vertices.length / 10;
 
-  // Origin offset places deck surface at local y = 14.0 when voxelSize = 2.8
-  return g.buildMesh(2.8, [0, -0.5, 0]);
+  // A thin, metre-scaled overlay lets paint span steel panels at any angle.
+  function stripe(x1: number, z1: number, x2: number, z2: number, width: number, color: number): void {
+    const halfWidth = width * .5 / Math.hypot(x2 - x1, z2 - z1);
+    const dx = (z2 - z1) * halfWidth;
+    const dz = (x1 - x2) * halfWidth;
+    const start = baseIndex + paint.length / 10;
+    for (const [x, z] of [
+      [x1 - dx, z1 - dz], [x2 - dx, z2 - dz], [x2 + dx, z2 + dz], [x1 + dx, z1 + dz]
+    ]) {
+      paint.push(x, CARRIER_DECK_Y + .025, z, 0, 1, 0,
+        (color >> 16) / 255, (color >> 8 & 255) / 255, (color & 255) / 255, 1);
+    }
+    paintIndices.push(start, start + 1, start + 2, start, start + 2, start + 3);
+  }
+  for (const x of [-12.8, 12.8]) stripe(x, -88, x, 109, .48, stripeWhite);
+  for (let z = -76; z < 93; z += 12) stripe(0, z, 0, z + 6, .98, stripeWhite);
+  for (const x of [-7.4, -4.4, 4.4, 7.4]) {
+    stripe(x, -102, x, -91, 1.35, stripeWhite);
+    stripe(x, 100, x, 110, 1.35, stripeWhite);
+  }
+  // Approach-side safety line and apron bays for the parked squadron.
+  for (let z = -82; z < 100; z += 8) {
+    const x = -14.8 - (z + 82) * .032;
+    stripe(x, z, x - .16, z + 5, .46, hazardYellow);
+  }
+  for (const z of [34, 67]) {
+    stripe(-31, z - 7.5, -18.5, z - 7.5, .38, stripeWhite);
+    stripe(-31, z + 7.5, -18.5, z + 7.5, .38, stripeWhite);
+    stripe(-31, z - 7.5, -31, z + 7.5, .38, stripeWhite);
+  }
+  const vertices = new Float32Array(hullMesh.vertices.length + paint.length);
+  vertices.set(hullMesh.vertices);
+  vertices.set(paint, hullMesh.vertices.length);
+  const Index = vertices.length / 10 > 65535 ? Uint32Array : Uint16Array;
+  const indices = new Index(hullMesh.indices.length + paintIndices.length);
+  indices.set(hullMesh.indices);
+  indices.set(paintIndices, hullMesh.indices.length);
+  return { vertices, indices, boundingRadius: hullMesh.boundingRadius };
 }
 
 /** Builds multi-span red suspension bridge connecting southern harbor headlands (z = +1350). */
@@ -212,11 +253,51 @@ export function buildBuoyGeometry(): MeshGeometryData {
 }
 
 export function buildTreeGeometry(): MeshGeometryData {
-  const g = new VoxelGrid();
-  g.fillBox(0, 0, 0, 0, 2, 0, 0x5c4033);
-  g.fillBox(-1, 3, -1, 1, 4, 1, 0x2b6e34);
-  g.fillBox(0, 5, 0, 0, 6, 0, 0x3d8b40);
-  return g.buildMesh(3.2, [0, 0, 0]);
+  type Point = [number, number, number];
+  const vertices: number[] = [];
+  const indices: number[] = [];
+  function face(a: Point, b: Point, c: Point, color: number): void {
+    const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2];
+    const vx = c[0] - a[0], vy = c[1] - a[1], vz = c[2] - a[2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    for (const p of [a, b, c]) {
+      indices.push(vertices.length / 10);
+      vertices.push(...p, nx / len, ny / len, nz / len,
+        (color >> 16) / 255, (color >> 8 & 255) / 255, (color & 255) / 255, 1);
+    }
+  }
+  const trunkRing = (side: number, height: number): Point => {
+    const angle = side * Math.PI * .4;
+    const radius = 1.15 - height * .035;
+    return [height * height * .009 + Math.cos(angle) * radius, height, Math.sin(angle) * radius];
+  };
+  for (let i = 0; i < 5; i++) {
+    for (const h of [0, 6]) {
+      const a = trunkRing(i, h), b = trunkRing(i + 1, h);
+      const c = trunkRing(i, h + 6), d = trunkRing(i + 1, h + 6);
+      face(a, c, b, 0x99764e);
+      face(c, d, b, 0x95704e);
+    }
+  }
+  for (let i = 0; i < 8; i++) {
+    const angle = i * Math.PI / 4 + Math.sin(i * 7) * .12;
+    const length = 7.4 + 1.5 * Math.sin(i * 11);
+    const leaf = (forward: number, side: number, y: number): Point =>
+      [1.3 + Math.cos(angle) * forward - Math.sin(angle) * side, y,
+        Math.sin(angle) * forward + Math.cos(angle) * side];
+    const root = leaf(0, 0, 12), ridge = leaf(length * .46, 0, 14.8);
+    const left = leaf(length * .54, -1.45, 13.3), right = leaf(length * .54, 1.45, 13.3);
+    const tip = leaf(length, 0, 9.0 + (i % 3));
+    for (const [a, b, c, color] of [
+      [root, ridge, left, 0x528b44], [ridge, tip, left, 0x529340],
+      [root, right, ridge, 0x387b41], [ridge, right, tip, 0x46873d]
+    ] as const) {
+      face(a, b, c, color);
+      face(c, b, a, 0x285b3e);
+    }
+  }
+  return { vertices: new Float32Array(vertices), indices: new Uint16Array(indices), boundingRadius: 18 };
 }
 
 export function buildLighthouseGeometry(): MeshGeometryData {

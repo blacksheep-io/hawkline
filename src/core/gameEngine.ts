@@ -5,12 +5,14 @@ import {
   buildLandingGearGeometry,
   buildMissileGeometry,
   buildParachuteGeometry,
+  drawEngineExhaust,
   buildSupportDroneGeometry
 } from '../assets/aircraftModels';
 import { VoxelGrid } from '../assets/voxelMesh';
 import type { SoundEngine } from '../audio/soundEngine';
 import { CameraController } from '../camera/cameraController';
 import { CombatSystem, STREAK_CATALOG, type RaidBossState } from '../combat/combatSystem';
+import { buildDeckCrew } from '../environment/deckCrew';
 import {
   buildBuoyGeometry,
   buildCargoContainerGeometry,
@@ -34,11 +36,13 @@ import type { InputActions, InputManager } from '../input/inputManager';
 import { clamp, composeAircraftModelMat4, composeTRSYawMat4, createMat4, lerp, wrapAngle } from '../math';
 import { createRaidBoss, stepRaidBoss } from '../modes/raidBoss';
 import { MultiplayerClient, isMultiplayerConfigured } from '../networking/multiplayerClient';
+import type { RoomFrame } from '../networking/roomProtocol';
 import { syncProfileToCloud } from '../networking/supabaseClient';
 import type { SaveStore } from '../persistence/saveStore';
 import {
   createAircraftEntity,
   placeAircraftForSpawn,
+  stepContrails,
   stepAircraftPhysics,
   type AircraftEntity
 } from '../physics/flightPhysics';
@@ -98,6 +102,13 @@ interface TerrainMeshEntry {
 
 const FIXED_DT = 1 / 60;
 
+function copyActiveEffects<T extends {active: boolean}>(pool: T[], samples: Partial<T>[]): void {
+  for (let i = 0; i < pool.length; i++) {
+    pool[i].active = i < samples.length;
+    if (pool[i].active) Object.assign(pool[i], samples[i]);
+  }
+}
+
 export class GameEngine {
   readonly renderer: RetroRenderer;
   readonly hudOverlay: HudOverlay;
@@ -122,14 +133,17 @@ export class GameEngine {
   playerDodges = 0;
 
   showPerfOverlay = false;
-  hangarOrbitAngle = 0.7;
+  hangarOrbitAngle = 2.1;
+  private flybyTime = 0;
 
   private bannerText = '';
   private bannerTimer = 0;
   private damageVignette = 0;
   private counterPulse = 0;
   private simTime = 0;
+  private lastRoomFrame = 0;
   private accumulator = 0;
+  private pendingPilot: InputActions['pilot'] | null = null;
   private lastRafMs = 0;
   private rafId = 0;
 
@@ -147,6 +161,8 @@ export class GameEngine {
   private structureMeshes = new Map<string, MeshBuffer>();
   private aircraftMeshes = new Map<string, { lod0: MeshBuffer; lod1: MeshBuffer }>();
   private gearMesh!: MeshBuffer;
+  private signaler!: MeshBuffer;
+  private technician!: MeshBuffer;
   private missileMesh!: MeshBuffer;
   private droneMesh!: MeshBuffer;
   private parachuteMesh!: MeshBuffer;
@@ -249,6 +265,8 @@ export class GameEngine {
     onProgress(80, 'SCULPTING VOXEL AIRCRAFT & BOSS FORTRESS...');
     await nextFrame();
     this.gearMesh = this.renderer.createMesh(buildLandingGearGeometry());
+    this.signaler = this.renderer.createMesh(buildDeckCrew(true));
+    this.technician = this.renderer.createMesh(buildDeckCrew(false));
     this.missileMesh = this.renderer.createMesh(buildMissileGeometry());
     this.droneMesh = this.renderer.createMesh(buildSupportDroneGeometry());
     this.parachuteMesh = this.renderer.createMesh(buildParachuteGeometry());
@@ -295,6 +313,8 @@ export class GameEngine {
 
   startMenuAttract(): void {
     this.screen = 'menu';
+    this.flybyTime = 0;
+    this.renderer.setWeather(this.saveStore.profile.settings.weather);
     this.mp.disconnect();
     this.combat.clearAll();
     this.raidBoss = null;
@@ -319,42 +339,21 @@ export class GameEngine {
       personality: 'aggressive'
     });
     this.aircraft.push(this.player);
-    for (let i = 0; i < 3; i++) {
-      this.aircraft.push(
-        createAircraftEntity({
-          id: `attract-b-${i}`,
-          callsign: `VIPER-${i + 1}`,
-          team: 0,
-          isPlayer: false,
-          isBot: true,
-          specIndex: i % 3,
-          x: (i - 1) * 260,
-          y: 190 + i * 25,
-          z: 500,
-          yaw: 0
-        })
-      );
-      this.aircraft.push(
-        createAircraftEntity({
-          id: `attract-r-${i}`,
-          callsign: `BOGEY-${i + 1}`,
-          team: 1,
-          isPlayer: false,
-          isBot: true,
-          specIndex: (i + 1) % 3,
-          x: (i - 1) * 320,
-          y: 210 + i * 20,
-          z: -800,
-          yaw: Math.PI
-        })
-      );
+    for (let i = 0; i < 2; i++) {
+      this.aircraft.push(createAircraftEntity({
+        id: `wing-${i}`, callsign: `HAWK-${i + 2}`, team: 0, isPlayer: false, isBot: true,
+        specIndex: (pIdx + i + 1) % AIRCRAFT_SPECS.length, x: 0, y: 0, z: 0, yaw: 0
+      }));
     }
+    this.stepMenuFlight(0);
     this.camera.mode = 'behind';
     this.camera.snapToAircraft(this.player);
   }
 
   enterHangar(): void {
     this.screen = 'hangar';
+    this.hangarOrbitAngle = 2.1;
+    this.renderer.setWeather(1);
     this.combat.clearAll();
     this.raidBoss = null;
     this.audio.setMusicMode('menu');
@@ -370,7 +369,8 @@ export class GameEngine {
       liveryIndex: pLiv,
       x: CARRIER_ORIGIN.x,
       y: CARRIER_DECK_Y + 1.9,
-      z: CARRIER_ORIGIN.z,
+      // The bow apron has clearance for a full portrait-camera orbit around the jet.
+      z: CARRIER_ORIGIN.z - 74,
       yaw: 0.35,
       onCarrier: true
     });
@@ -386,6 +386,10 @@ export class GameEngine {
   }
 
   startMatch(mode: GameModeId, roomCode = ''): void {
+    this.mp.disconnect();
+    this.lastRoomFrame = 0;
+    this.pendingPilot = null;
+    this.renderer.setWeather(this.saveStore.profile.settings.weather);
     this.audio.unlock();
     this.audio.setMusicMode('combat');
     this.modeId = mode;
@@ -433,7 +437,7 @@ export class GameEngine {
     this.raidBoss = null;
 
     if (mode === 'dogfight') {
-      this.modeLabel = isMultiplayerConfigured() && roomCode ? `8v8 ONLINE ROOM ${roomCode}` : '8v8 TEAM DOGFIGHT (OFFLINE AI)';
+      this.modeLabel = '8v8 TEAM DOGFIGHT (OFFLINE AI)';
       this.timeRemaining = 300;
       const personalities: Array<AircraftEntity['aiPersonality']> = ['aggressive', 'interceptor', 'wingman', 'cautious'];
       for (let i = 1; i < 8; i++) {
@@ -470,8 +474,12 @@ export class GameEngine {
         placeAircraftForSpawn(bot, false, i);
         this.aircraft.push(bot);
       }
-      if (isMultiplayerConfigured() && roomCode) {
-        this.mp.connect(roomCode, this.saveStore.profile.callsign, () => undefined, () => undefined);
+      if (isMultiplayerConfigured()) {
+        this.mp.connect(roomCode || 'PUBLIC', this.saveStore.profile, frame => this.receiveRoomFrame(frame), () => {
+          this.modeLabel = '8v8 TEAM DOGFIGHT (OFFLINE AI)';
+          for (const jet of this.aircraft) jet.isBot = !jet.isPlayer;
+          this.showBanner('ROOM OFFLINE · FLYING WITH AI', 3);
+        });
       }
     } else if (mode === 'practice') {
       this.modeLabel = 'PRACTICE SKIRMISH';
@@ -592,6 +600,7 @@ export class GameEngine {
   }
 
   togglePause(): void {
+    this.pendingPilot = null;
     if (this.screen === 'play') {
       this.screen = 'paused';
       this.input.resetAll();
@@ -605,7 +614,7 @@ export class GameEngine {
     this.lastRafMs = performance.now();
     const frame = (nowMs: number) => {
       this.rafId = requestAnimationFrame(frame);
-      const rawDt = Math.min(0.05, Math.max(0.0001, (nowMs - this.lastRafMs) / 1000));
+      const rawDt = Math.min(1, Math.max(0.0001, (nowMs - this.lastRafMs) / 1000));
       this.lastRafMs = nowMs;
 
       const cpuStart = performance.now();
@@ -628,6 +637,7 @@ export class GameEngine {
       if (input.pausePressed) {
         this.togglePause();
       }
+      this.mp.sendControls(input, this.screen === 'paused');
     }
 
     if (this.screen === 'play') {
@@ -636,18 +646,18 @@ export class GameEngine {
         this.tutorialDidCamSwitch = true;
         this.audio.playUiClick();
       }
-      if (input.cycleTargetPressed) {
+      if (input.cycleTargetPressed && !this.mp.connected) {
         this.combat.cycleTarget(this.player, this.aircraft, this.raidBoss);
         this.audio.playUiClick();
       }
-      if (input.streak1Pressed) {
+      if (input.streak1Pressed && !this.mp.connected) {
         const sId = this.saveStore.profile.streakSlots[0];
         if (this.combat.activateStreak(this.player, 0, sId)) {
           this.showBanner(`${STREAK_CATALOG[sId].name} ACTIVE!`, 1.5);
           this.audio.playDodgeSuccess();
         }
       }
-      if (input.streak2Pressed) {
+      if (input.streak2Pressed && !this.mp.connected) {
         const sId = this.saveStore.profile.streakSlots[1];
         if (this.combat.activateStreak(this.player, 1, sId)) {
           this.showBanner(`${STREAK_CATALOG[sId].name} ACTIVE!`, 1.5);
@@ -660,27 +670,41 @@ export class GameEngine {
       }
     }
 
-    if (this.screen !== 'paused' && this.screen !== 'loading' && this.screen !== 'results') {
-      this.accumulator += realDt;
+    if (this.mp.connected) {
+      this.simTime += realDt;
+      this.bannerTimer = Math.max(0, this.bannerTimer - realDt);
+      this.damageVignette = Math.max(0, this.damageVignette - realDt * 1.9);
+    } else if (this.screen !== 'paused' && this.screen !== 'loading' && this.screen !== 'results') {
+      this.accumulator += Math.min(0.1, realDt);
+      // At 90/120 Hz a render can poll a tap between two physics steps.
+      if (this.pendingPilot && this.screen === 'play') {
+        input.pilot.fireCannon ||= this.pendingPilot.fireCannon;
+        input.pilot.fireMissile ||= this.pendingPilot.fireMissile;
+        input.pilot.snapRoll ||= this.pendingPilot.snapRoll;
+        input.pilot.eject ||= this.pendingPilot.eject;
+      }
+      this.pendingPilot = this.screen === 'play' && this.accumulator < FIXED_DT ? input.pilot : null;
       while (this.accumulator >= FIXED_DT) {
         this.stepSimulation(FIXED_DT, input);
         this.accumulator -= FIXED_DT;
       }
     }
 
-    const alpha = clamp(this.accumulator / FIXED_DT, 0, 1);
+    const alpha = this.mp.connected ? clamp((performance.now() - this.lastRoomFrame) * 0.015, 0, 1)
+      : clamp(this.accumulator / FIXED_DT, 0, 1);
     const cssW = Math.max(1, this.renderer.canvas.clientWidth || window.innerWidth);
     const cssH = Math.max(1, this.renderer.canvas.clientHeight || window.innerHeight);
     const aspect = cssW / cssH;
 
     let camParams: CameraFrameParams;
-    if (this.screen === 'hangar') {
-      this.hangarOrbitAngle += realDt * 0.35;
+    if (this.screen === 'hangar' || this.screen === 'menu') {
+      const hangar = this.screen === 'hangar';
+      if (hangar) this.hangarOrbitAngle += realDt * 0.10;
+      const p = this.player;
       camParams = this.camera.updateShowcase(
-        { x: this.player.x, y: this.player.y + 1.5, z: this.player.z },
-        this.hangarOrbitAngle,
-        21,
-        6.5,
+        { x: lerp(p.prevX, p.x, alpha), y: lerp(p.prevY, p.y, alpha), z: lerp(p.prevZ, p.z, alpha) },
+        hangar ? this.hangarOrbitAngle : 2.16 - p.yaw + 0.12 * Math.sin(this.flybyTime * 0.22),
+        hangar ? 'hangar' : 'menu',
         aspect
       );
     } else {
@@ -700,10 +724,10 @@ export class GameEngine {
         input,
         modeId: this.modeId
       });
-      this.onHudTick?.(this.buildHudSnapshot());
     } else {
       this.hudOverlay.clear();
     }
+    if (this.screen === 'play' || this.screen === 'paused') this.onHudTick?.(this.buildHudSnapshot());
 
     // Update continuous engine & music synthesis
     const activeFlight =
@@ -721,12 +745,99 @@ export class GameEngine {
     );
   }
 
+  private receiveRoomFrame(frame: RoomFrame): void {
+    const previous = new Map(this.aircraft.map(jet => [jet.id, jet]));
+    const firstFrame = !this.lastRoomFrame;
+    const now = performance.now();
+    const dt = Math.min(0.2, (now - this.lastRoomFrame) / 1000);
+    this.lastRoomFrame = now;
+    this.modeLabel = `8v8 · ROOM ${this.mp.roomCode}`;
+    this.aircraft = frame.players.map(state => {
+      const own = state.id === this.mp.id;
+      const jet = previous.get(state.id) ?? createAircraftEntity({...state, isPlayer: own});
+      const jumped = Math.hypot(jet.x - state.x, jet.y - state.y, jet.z - state.z) > 120;
+      if (own && !firstFrame) {
+        if (jet.ammo > state.ammo) this.audio.playCannon();
+        if (jet.missiles > state.missiles) this.audio.playMissileLaunch();
+        if (jet.hp > state.hp) { this.damageVignette = 0.7; this.audio.playHit(); }
+        if (jet.deaths < state.deaths) this.audio.playExplosion();
+        if (jet.counterWindowTimer <= 0 && state.counterWindowTimer > 0) this.playerDodges++;
+      }
+      jet.prevX = jumped ? state.x : jet.x;
+      jet.prevY = jumped ? state.y : jet.y;
+      jet.prevZ = jumped ? state.z : jet.z;
+      jet.prevYaw = jumped ? state.yaw : jet.yaw;
+      jet.prevPitch = jumped ? state.pitch : jet.pitch;
+      jet.prevRoll = jumped ? state.roll : jet.roll;
+      Object.assign(jet, state);
+      jet.spec = AIRCRAFT_SPECS[state.specIndex];
+      if (jumped || jet.phase !== 'airborne') jet.trails.length = 0;
+      if (jet.phase === 'airborne') stepContrails(jet, dt);
+      if (own) {
+        this.player = jet;
+        if (firstFrame || jumped) this.camera.snapToAircraft(jet);
+      }
+      return jet;
+    });
+    copyActiveEffects(this.combat.bullets, frame.bullets);
+    copyActiveEffects(this.combat.missiles, frame.missiles);
+    copyActiveEffects(this.combat.particles, frame.particles.map(p => ({...p, life: 1, maxLife: 1})));
+    this.combat.killFeed.splice(0, this.combat.killFeed.length, ...frame.feed);
+    this.score = frame.score;
+    this.timeRemaining = frame.timeRemaining;
+    if (firstFrame) this.showBanner(`ROOM ${this.mp.roomCode} · ${this.player.team ? 'RED' : 'BLUE'} SQUADRON`, 3);
+    if (frame.complete) this.finishMatch(this.score[this.player.team] >= this.score[1 - this.player.team]);
+  }
+
+  private stepMenuFlight(dt: number): void {
+    this.flybyTime += dt;
+    const turn = this.flybyTime * 0.051;
+    // Fly across the shipping channel so the opening shot looks out over the bay.
+    const bearing = 1.88;
+    const pathX = 540 * (1 - Math.cos(turn));
+    const pathZ = -1100 * Math.sin(turn);
+    const flightX = 90 + pathX * Math.cos(bearing) - pathZ * Math.sin(bearing);
+    const flightZ = 580 + pathZ * Math.cos(bearing) + pathX * Math.sin(bearing);
+    const yaw = bearing + Math.atan2(540 * Math.sin(turn), 1100 * Math.cos(turn));
+    for (let i = 0; i < this.aircraft.length; i++) {
+      const jet = this.aircraft[i];
+      const side = i === 0 ? 0 : i === 1 ? -55 : 86;
+      const aft = i * 48;
+      jet.prevX = jet.x;
+      jet.prevY = jet.y;
+      jet.prevZ = jet.z;
+      jet.prevYaw = jet.yaw;
+      jet.prevPitch = jet.pitch;
+      jet.prevRoll = jet.roll;
+      jet.x = flightX + side * Math.cos(yaw) - aft * Math.sin(yaw);
+      jet.z = flightZ + side * Math.sin(yaw) + aft * Math.cos(yaw);
+      jet.y = 450 + 22 * Math.sin(turn * 2) + i * 8;
+      jet.yaw = yaw;
+      jet.pitch = 0.045 + 0.025 * Math.sin(turn);
+      jet.roll = 0.32 + 0.10 * Math.sin(turn * 2 + i);
+      if (dt === 0) {
+        jet.prevX = jet.x;
+        jet.prevY = jet.y;
+        jet.prevZ = jet.z;
+        jet.prevYaw = yaw;
+        jet.prevPitch = jet.pitch;
+        jet.prevRoll = jet.roll;
+      } else {
+        stepContrails(jet, dt);
+      }
+    }
+  }
+
   private stepSimulation(dt: number, input: InputActions): void {
     this.simTime += dt;
     this.bannerTimer = Math.max(0, this.bannerTimer - dt);
     this.damageVignette = Math.max(0, this.damageVignette - dt * 1.9);
     this.counterPulse = Math.max(0, this.counterPulse - dt * 1.4);
 
+    if (this.screen === 'menu') {
+      this.stepMenuFlight(dt);
+      return;
+    }
     if (this.screen === 'hangar') {
       // Gently animate hangar idle glow
       return;
@@ -860,7 +971,7 @@ export class GameEngine {
         this.timeRemaining -= dt;
         const winTarget = this.modeId === 'dogfight' ? 75 : 15;
         if (this.timeRemaining <= 0 || this.score[0] >= winTarget || this.score[1] >= winTarget) {
-          this.finishMatch(this.score[0] >= this.score[1]);
+          this.finishMatch(this.score[this.player.team] >= this.score[1 - this.player.team]);
           return;
         }
       } else if (this.modeId === 'survival') {
@@ -1062,6 +1173,19 @@ export class GameEngine {
       this.renderer.drawMesh(mesh, this.tmpMat, { x: st.x, y: st.y + 18, z: st.z }, st.boundingRadius);
     }
 
+    if (Math.hypot(cam.pos.x - CARRIER_ORIGIN.x, cam.pos.y - CARRIER_DECK_Y, cam.pos.z - CARRIER_ORIGIN.z) < 350) {
+      for (const [i, offset] of [34, 67].entries()) {
+        const hull = this.aircraftMeshes.get(`${AIRCRAFT_SPECS[i].id}-t0`)!.lod1;
+        composeTRSYawMat4(-22, CARRIER_DECK_Y + 1.9, CARRIER_ORIGIN.z + offset, -0.26, 1, 1, 1, this.tmpMat);
+        this.renderer.drawMesh(hull, this.tmpMat);
+        this.renderer.drawMesh(this.gearMesh, this.tmpMat);
+      }
+      composeTRSYawMat4(7.4, CARRIER_DECK_Y, CARRIER_ORIGIN.z + 58, Math.PI - 0.3, 1, 1, 1, this.tmpMat);
+      this.renderer.drawMesh(this.signaler, this.tmpMat);
+      composeTRSYawMat4(-9, CARRIER_DECK_Y, CARRIER_ORIGIN.z + 9, -1.3, 1, 1, 1, this.tmpMat);
+      this.renderer.drawMesh(this.technician, this.tmpMat);
+    }
+
     // 3. Raid Boss & Turrets
     if (this.raidBoss && this.raidBoss.active) {
       composeTRSYawMat4(this.raidBoss.x, this.raidBoss.y, this.raidBoss.z, this.raidBoss.yaw, 1, 1, 1, this.tmpMat);
@@ -1106,12 +1230,15 @@ export class GameEngine {
       const iroll = wrapAngle(j.prevRoll + wrapAngle(j.roll - j.prevRoll) * alpha);
 
       if (!hideOwnHull) {
-        const key = j.isPlayer ? `${j.spec.id}-p${j.liveryIndex}` : `${j.spec.id}-t${j.team}`;
+        const key = (j.isPlayer || !j.isBot) ? `${j.spec.id}-p${j.liveryIndex}` : `${j.spec.id}-t${j.team}`;
         const meshPair = this.aircraftMeshes.get(key);
         if (meshPair) {
           const dist = Math.hypot(ix - cam.pos.x, iy - cam.pos.y, iz - cam.pos.z);
           const mesh = dist > 550 ? meshPair.lod1 : meshPair.lod0;
           composeAircraftModelMat4({ x: ix, y: iy, z: iz }, iyaw, ipitch, iroll, 1, 1, 1, this.tmpMat);
+          if (j.isPlayer && (j.phase === 'carrier_ready' || j.phase === 'carrier_roll')) {
+            this.renderer.drawDeckShadow(mesh, this.tmpMat, CARRIER_DECK_Y);
+          }
           this.renderer.drawMesh(
             mesh,
             this.tmpMat,
@@ -1120,6 +1247,9 @@ export class GameEngine {
             j.hitFlash,
             j.shieldTimer > 0 ? 1.0 : 0.0
           );
+          if (j.phase === 'airborne' || j.phase === 'carrier_roll' || j.phase === 'stalled') {
+            drawEngineExhaust(this.renderer.particles, this.tmpMat, j.spec.id, j.boosting, this.simTime);
+          }
           if (j.gearDeployed > 0.15) {
             composeAircraftModelMat4(
               { x: ix, y: iy, z: iz },
@@ -1187,13 +1317,6 @@ export class GameEngine {
         );
       }
 
-      // Afterburner flame particle puff
-      if (j.boosting && (j.phase === 'airborne' || j.phase === 'carrier_roll')) {
-        const bx = ix - Math.sin(iyaw) * 4.5;
-        const by = iy - Math.sin(ipitch) * 4.5;
-        const bz = iz + Math.cos(iyaw) * 4.5;
-        this.renderer.particles.pushParticle(bx, by, bz, 2.2, 1.0, 0.58, 0.14, 0.85);
-      }
     }
 
     // 5. Homing Missiles
@@ -1301,6 +1424,8 @@ export class GameEngine {
       },
       renderStats: { ...this.renderer.stats },
       aircraftCount: this.aircraft.length,
+      room: this.mp.connected ? { code: this.mp.roomCode, pilot: this.mp.id, team: this.player.team,
+        humanPilots: this.aircraft.filter(jet => !jet.isBot).length } : null,
       storageAvailable: this.saveStore.storageAvailable,
       inputSteer: this.lastInput ? [this.lastInput.pilot.steerX, this.lastInput.pilot.steerY] : [0, 0]
     };

@@ -13,13 +13,19 @@
     "test:watch": "vitest",
     "test:e2e": "node tests/e2e/verify-browser.mjs",
     "typecheck": "tsc --noEmit",
-    "server": "node --experimental-strip-types server/index.ts"
+    "server": "esbuild server/index.ts --bundle --platform=node --format=esm --packages=external --outfile=node_modules/.vite/hawkline-server.mjs && node node_modules/.vite/hawkline-server.mjs"
   },
   "devDependencies": {
+    "@types/three": "0.166.0",
+    "@types/ws": "^8.18.2",
     "esbuild": "^0.25.0",
     "playwright": "^1.52.0",
     "typescript": "^5.8.2",
-    "vitest": "^3.1.1",
-    "vite": "^6.2.6"
+    "vite": "^6.2.6",
+    "vitest": "^3.1.1"
+  },
+  "dependencies": {
+    "three": "0.166.1",
+    "ws": "8.18.3"
   }
 }

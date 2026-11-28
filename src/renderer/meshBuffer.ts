@@ -1,3 +1,5 @@
+import { BufferAttribute, BufferGeometry, InterleavedBuffer, InterleavedBufferAttribute } from 'three';
+
 /**
  * Geometry upload & VAO management for static meshes and GPU-instanced batches.
  * Interleaved vertex format (10 floats / 40 bytes per vertex):
@@ -9,59 +11,18 @@ export interface MeshGeometryData {
   boundingRadius: number;
 }
 
-export class MeshBuffer {
-  readonly vao: WebGLVertexArrayObject;
-  readonly vbo: WebGLBuffer;
-  readonly ibo: WebGLBuffer;
-  readonly indexCount: number;
-  readonly indexType: number;
+export class MeshBuffer extends BufferGeometry {
   readonly triangleCount: number;
   readonly boundingRadius: number;
-  private readonly gl: WebGL2RenderingContext;
-
-  constructor(gl: WebGL2RenderingContext, data: MeshGeometryData) {
-    this.gl = gl;
-    this.indexCount = data.indices.length;
-    this.triangleCount = Math.floor(this.indexCount / 3);
+  constructor(data: MeshGeometryData) {
+    super();
+    this.triangleCount = Math.floor(data.indices.length / 3);
     this.boundingRadius = data.boundingRadius;
-    this.indexType = data.indices instanceof Uint32Array ? gl.UNSIGNED_INT : gl.UNSIGNED_SHORT;
-
-    const vao = gl.createVertexArray();
-    const vbo = gl.createBuffer();
-    const ibo = gl.createBuffer();
-    if (!vao || !vbo || !ibo) throw new Error('Failed to create MeshBuffer GPU objects');
-    this.vao = vao;
-    this.vbo = vbo;
-    this.ibo = ibo;
-
-    gl.bindVertexArray(vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, data.vertices, gl.STATIC_DRAW);
-
-    const stride = 40;
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 12);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 4, gl.FLOAT, false, stride, 24);
-
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
-    gl.bindVertexArray(null);
-  }
-
-  draw(): void {
-    const { gl } = this;
-    gl.bindVertexArray(this.vao);
-    gl.drawElements(gl.TRIANGLES, this.indexCount, this.indexType, 0);
-  }
-
-  dispose(): void {
-    const { gl } = this;
-    gl.deleteVertexArray(this.vao);
-    gl.deleteBuffer(this.vbo);
-    gl.deleteBuffer(this.ibo);
+    const buffer = new InterleavedBuffer(data.vertices, 10);
+    this.setAttribute('position', new InterleavedBufferAttribute(buffer, 3, 0));
+    this.setAttribute('normal', new InterleavedBufferAttribute(buffer, 3, 3));
+    this.setAttribute('color', new InterleavedBufferAttribute(buffer, 4, 6));
+    this.setIndex(new BufferAttribute(data.indices, 1));
   }
 }
 
@@ -80,6 +41,7 @@ export class InstancedMeshBatch {
   readonly maxInstances: number;
   readonly instanceData: Float32Array;
   instanceCount = 0;
+  private dirty = false;
   private readonly gl: WebGL2RenderingContext;
 
   constructor(gl: WebGL2RenderingContext, data: MeshGeometryData, maxInstances: number) {
@@ -143,14 +105,18 @@ export class InstancedMeshBatch {
     this.instanceData[base + 18] = b;
     this.instanceData[base + 19] = tintBlend;
     this.instanceCount++;
+    this.dirty = true;
   }
 
   draw(): number {
     if (this.instanceCount === 0) return 0;
     const { gl } = this;
     gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData.subarray(0, this.instanceCount * 20));
+    if (this.dirty) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.instanceVbo);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instanceData, 0, this.instanceCount * 20);
+      this.dirty = false;
+    }
     gl.drawElementsInstanced(gl.TRIANGLES, this.indexCount, this.indexType, 0, this.instanceCount);
     return this.triangleCount * this.instanceCount;
   }

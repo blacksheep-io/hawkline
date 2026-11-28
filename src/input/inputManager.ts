@@ -55,7 +55,7 @@ export interface InputActions {
  */
 export class InputManager {
   private readonly keys = new Set<string>();
-  private readonly prevKeys = new Set<string>();
+  private readonly pressedKeys = new Set<string>();
 
   private bindings: KeyBindings = { ...DEFAULT_KEY_BINDINGS };
   private invertY = false;
@@ -81,6 +81,7 @@ export class InputManager {
     roll: false
   };
   private queuedTapRoll = false;
+  private queuedMissile = false;
   private queuedCamera = false;
   private queuedTarget = false;
   private queuedPause = false;
@@ -133,7 +134,15 @@ export class InputManager {
   }
 
   setTouchButton(name: 'cannon' | 'missile' | 'boost' | 'roll', down: boolean): void {
+    if (down && !this.touchButtons[name]) {
+      if (name === 'missile') this.queuedMissile = true;
+      if (name === 'roll') this.queuedTapRoll = true;
+    }
     this.touchButtons[name] = down;
+  }
+
+  triggerTarget(): void {
+    this.queuedTarget = true;
   }
 
   triggerCamera(): void {
@@ -151,14 +160,16 @@ export class InputManager {
 
   resetAll = (): void => {
     this.keys.clear();
-    this.prevKeys.clear();
+    this.pressedKeys.clear();
     this.joyPointerId = null;
+    this.canvas?.removeAttribute('data-steering');
     this.joyX = 0;
     this.joyY = 0;
     this.mouseSteerX = 0;
     this.mouseSteerY = 0;
     this.touchButtons = { cannon: false, missile: false, boost: false, roll: false };
     this.queuedTapRoll = false;
+    this.queuedMissile = false;
     this.queuedCamera = false;
     this.queuedTarget = false;
     this.queuedPause = false;
@@ -173,9 +184,10 @@ export class InputManager {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
-    if (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow')) {
+    if (document.getElementById('hud-layer') && (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow'))) {
       e.preventDefault();
     }
+    if (!e.repeat && !this.keys.has(e.code)) this.pressedKeys.add(e.code);
     this.keys.add(e.code);
   };
 
@@ -189,13 +201,14 @@ export class InputManager {
       // Optional mouse steering when hovering/clicking canvas
       this.updateMouseSteer(e);
       if (e.button === 0) this.touchButtons.cannon = true;
-      if (e.button === 2) this.touchButtons.missile = true;
+      if (e.button === 2) this.setTouchButton('missile', true);
       return;
     }
 
     // Touch / Pen drag flight steering across main canvas
     if (this.joyPointerId === null) {
       this.joyPointerId = e.pointerId;
+      this.canvas.setAttribute('data-steering', '');
       this.joyOriginX = e.clientX;
       this.joyOriginY = e.clientY;
       this.joyX = 0;
@@ -233,10 +246,11 @@ export class InputManager {
     if (e.pointerId === this.joyPointerId) {
       const elapsed = performance.now() - this.skyTapStartTime;
       // Quick tap in upper sky region performs Snap Roll (matching mobile UX)
-      if (!this.skyTapMoved && elapsed < 220 && e.clientY < window.innerHeight * 0.45) {
+      if (e.type === 'pointerup' && !this.skyTapMoved && elapsed < 220 && e.clientY < window.innerHeight * 0.45) {
         this.queuedTapRoll = true;
       }
       this.joyPointerId = null;
+      this.canvas?.removeAttribute('data-steering');
       this.joyX = 0;
       this.joyY = 0;
     }
@@ -253,7 +267,7 @@ export class InputManager {
   }
 
   private isPressedNow(code: string): boolean {
-    return this.keys.has(code) && !this.prevKeys.has(code);
+    return this.pressedKeys.has(code);
   }
 
   /** Polls keyboard, multitouch, mouse, and Gamepad into one clean frame action snapshot. */
@@ -309,17 +323,14 @@ export class InputManager {
     const fireMissile =
       this.isPressedNow(b.missile) ||
       this.isPressedNow('ShiftRight') ||
-      this.touchButtons.missile ||
+      this.queuedMissile ||
       padMissile;
-    // Clear single-shot touch missile tap after polling if desired, or let cooldown gate it;
-    // keep touchButtons.missile held state only while finger down, fire edge handled by missileCooldown.
 
     const boost =
       this.keys.has(b.boost) || this.keys.has('KeyB') || this.touchButtons.boost || padBoost;
     const snapRoll =
       this.isPressedNow(b.roll) ||
       this.isPressedNow('KeyE') ||
-      this.touchButtons.roll ||
       this.queuedTapRoll ||
       padRoll;
     const eject = this.isPressedNow(b.eject) || this.queuedEject;
@@ -332,10 +343,9 @@ export class InputManager {
     const tutorialTogglePressed = this.isPressedNow('KeyT');
     const intelTogglePressed = this.isPressedNow('KeyI');
 
-    // Sync prevKeys and clear single-frame edge queues
-    this.prevKeys.clear();
-    for (const k of this.keys) this.prevKeys.add(k);
+    this.pressedKeys.clear();
     this.queuedTapRoll = false;
+    this.queuedMissile = false;
     this.queuedCamera = false;
     this.queuedTarget = false;
     this.queuedPause = false;

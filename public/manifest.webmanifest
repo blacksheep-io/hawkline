@@ -1,7 +1,7 @@
 {
-  "name": "HAWKLINE — Arcade Aerial Combat",
+  "name": "HAWKLINE — Air Dominance",
   "short_name": "HAWKLINE",
-  "description": "Own the Skies. Break the Formation. Retro 3D WebGL2 aerial combat game.",
+  "description": "Pixel-art aerial combat over a tropical island chain. Fly solo practice sorties or join a squadron.",
   "start_url": "./",
   "display": "fullscreen",
   "orientation": "any",

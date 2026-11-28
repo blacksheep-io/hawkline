@@ -22,7 +22,7 @@ async function boot(): Promise<void> {
   }
 
   // Register PWA service worker only over HTTP(S) hosted environments
-  if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
+  if (!import.meta.env?.DEV && 'serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('./sw.js').catch(() => undefined);
   }
 
@@ -39,9 +39,10 @@ async function boot(): Promise<void> {
   } catch (err) {
     uiRoot.innerHTML = `<div class="hl-modal-wrap"><div class="hl-panel hl-modal">
       <h2>WEBGL 2 REQUIRED</h2>
-      <p>HAWKLINE requires a WebGL 2 capable browser GPU context to render 3D voxel combat.</p>
-      <pre>${err instanceof Error ? err.message : String(err)}</pre>
+      <p>Enable hardware acceleration in a browser with WebGL 2 support to fly.</p>
+      <pre></pre>
     </div></div>`;
+    uiRoot.querySelector('pre')!.textContent = err instanceof Error ? err.message : String(err);
     return;
   }
 

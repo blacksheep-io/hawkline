@@ -1,105 +1,79 @@
-export interface RemoteAircraftState {
-  id: string;
-  callsign: string;
-  team: 0 | 1;
-  specIndex: number;
-  x: number;
-  y: number;
-  z: number;
-  yaw: number;
-  pitch: number;
-  roll: number;
-  speed: number;
-  hp: number;
+import type { InputActions } from '../input/inputManager';
+import type { HawklineProfileV2 } from '../persistence/saveStore';
+import type { RoomFrame } from './roomProtocol';
+
+function roomEndpoint(): string {
+  if (typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return '';
+  const configured = import.meta.env?.VITE_MULTIPLAYER_WS_URL;
+  if (configured) return configured;
+  return import.meta.env?.DEV ? `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/rooms` : '';
 }
 
-export interface RoomSnapshotMsg {
-  type: 'snapshot';
-  tick: number;
-  score: [number, number];
-  timeRemaining: number;
-  players: RemoteAircraftState[];
-}
+export function isMultiplayerConfigured(): boolean { return Boolean(roomEndpoint()); }
 
-const WS_URL = (import.meta.env?.VITE_MULTIPLAYER_WS_URL as string | undefined) ?? '';
-
-export function isMultiplayerConfigured(): boolean {
-  return Boolean(WS_URL);
-}
-
-/**
- * Optional WebSocket client for connecting to HAWKLINE's dedicated authoritative server (`server/index.ts`).
- * Never required for offline play; clearly marks offline fallback when unconfigured.
- */
 export class MultiplayerClient {
-  private ws: WebSocket | null = null;
-  connected = false;
+  private socket: WebSocket | null = null;
+  private lastSent = 0;
+  private lastActions = '';
+  id = '';
   roomCode = '';
-  pingMs: number | null = null;
+  get connected(): boolean { return Boolean(this.id); }
 
-  connect(
-    roomCode: string,
-    callsign: string,
-    onSnapshot: (snap: RoomSnapshotMsg) => void,
-    onStatus: (status: string) => void
-  ): void {
-    if (!WS_URL) {
-      onStatus('Offline mode (no multiplayer server configured)');
-      return;
-    }
+  connect(code: string, profile: HawklineProfileV2, onFrame: (frame: RoomFrame) => void, onLost: () => void): void {
     this.disconnect();
-    this.roomCode = roomCode;
     try {
-      const ws = new WebSocket(`${WS_URL}?room=${encodeURIComponent(roomCode)}&callsign=${encodeURIComponent(callsign)}`);
-      this.ws = ws;
-      ws.onopen = () => {
-        this.connected = true;
-        onStatus(`Connected to room ${roomCode}`);
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const msg = JSON.parse(String(ev.data)) as RoomSnapshotMsg | { type: 'pong'; ts: number };
-          if (msg.type === 'pong') {
-            this.pingMs = Math.round(performance.now() - msg.ts);
-          } else if (msg.type === 'snapshot') {
-            onSnapshot(msg);
-          }
-        } catch {
-          // Ignore malformed packet
+      const url = new URL(roomEndpoint());
+      url.searchParams.set('room', code || 'PUBLIC');
+      url.searchParams.set('callsign', profile.callsign);
+      url.searchParams.set('airframe', String(profile.selectedJet));
+      url.searchParams.set('paint', String(profile.liveries[profile.selectedJet] || 0));
+      url.searchParams.set('assist', profile.settings.assistMode);
+      for (const slot of profile.streakSlots) url.searchParams.append('streak', slot);
+      const ws = this.socket = new WebSocket(url);
+      ws.onmessage = event => {
+        if (this.socket !== ws) return;
+        let msg;
+        try { msg = JSON.parse(event.data); } catch { return; }
+        if (msg.type === 'welcome') {
+          this.id = msg.id;
+          this.roomCode = msg.room;
+        } else if (msg.type === 'snapshot' && this.id) {
+          onFrame(msg as RoomFrame);
         }
       };
       ws.onclose = () => {
-        this.connected = false;
-        onStatus('Disconnected from multiplayer room');
+        if (this.socket !== ws) return;
+        this.disconnect();
+        onLost();
       };
-      ws.onerror = () => {
-        this.connected = false;
-        onStatus('Multiplayer connection failed — using offline AI');
-      };
-    } catch {
-      onStatus('Multiplayer unavailable');
-    }
+    } catch { onLost(); }
   }
 
-  sendInputState(state: {
-    x: number;
-    y: number;
-    z: number;
-    yaw: number;
-    pitch: number;
-    roll: number;
-    speed: number;
-    hp: number;
-  }): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(JSON.stringify({ type: 'state', ...state }));
+  sendControls(input: InputActions, paused: boolean): void {
+    const socket = this.socket;
+    if (!this.connected || socket?.readyState !== WebSocket.OPEN) return;
+    const p = input.pilot;
+    const message = {
+      type: 'input', steerX: paused ? 0 : Math.round(p.steerX * 100) / 100,
+      steerY: paused ? 0 : Math.round(p.steerY * 100) / 100,
+      boost: !paused && p.boost, fireCannon: !paused && p.fireCannon, fireMissile: !paused && p.fireMissile,
+      snapRoll: !paused && p.snapRoll, eject: !paused && p.eject, cycle: !paused && input.cycleTargetPressed,
+      slot: paused ? -1 : input.streak1Pressed ? 0 : input.streak2Pressed ? 1 : -1
+    };
+    const state = JSON.stringify(message);
+    const now = performance.now();
+    if (state === this.lastActions && now - this.lastSent < 180) return;
+    this.lastActions = state;
+    this.lastSent = now;
+    socket.send(state);
   }
 
   disconnect(): void {
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
-    this.connected = false;
+    const ws = this.socket;
+    this.socket = null;
+    this.id = '';
+    this.roomCode = '';
+    this.lastActions = '';
+    if (ws) { ws.onclose = null; ws.onmessage = null; ws.close(); }
   }
 }

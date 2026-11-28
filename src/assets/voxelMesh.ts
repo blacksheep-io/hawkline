@@ -231,9 +231,9 @@ export class VoxelGrid {
 
         // Flip diagonal to avoid AO interpolation anisotropy artifacts
         if (aoValues[0] + aoValues[2] > aoValues[1] + aoValues[3]) {
-          inds.push(baseVert, baseVert + 1, baseVert + 2, baseVert, baseVert + 2, baseVert + 3);
+          inds.push(baseVert, baseVert + 2, baseVert + 1, baseVert, baseVert + 3, baseVert + 2);
         } else {
-          inds.push(baseVert + 1, baseVert + 2, baseVert + 3, baseVert + 1, baseVert + 3, baseVert);
+          inds.push(baseVert + 1, baseVert + 3, baseVert + 2, baseVert + 1, baseVert, baseVert + 3);
         }
       }
     }

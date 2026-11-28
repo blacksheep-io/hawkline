@@ -4,14 +4,36 @@
  */
 
 export function pixelLogoSvg(): string {
-  return `<svg viewBox="0 0 220 44" class="hl-logo-svg" shape-rendering="crispEdges" aria-label="HAWKLINE">
-    <polygon points="10,12 42,6 30,14 48,14 28,20 40,22 14,24" fill="#ff7a1f"/>
-    <polygon points="14,14 34,10 26,16 14,20" fill="#ffd23f"/>
-    <text x="54" y="29" fill="#f3f6f8" font-family="'Courier New',monospace" font-weight="900" font-style="italic" font-size="28" letter-spacing="3">HAWKLINE</text>
-    <rect x="54" y="34" width="156" height="3" fill="#ff7a1f"/>
-    <rect x="54" y="34" width="46" height="3" fill="#35d2ff"/>
+  // Each letter is cut from the same 12-unit-high stencil. Stepped corners
+  // keep the wordmark legible at both thumbnail and title-screen scales.
+  const glyphs = [
+    'M0 0h4v4h5V0h4v12H9V8H4v4H0z',
+    'M0 12V3h1V2h1V1h1V0h8v1h1v1h1v10H9V8H4v4z M4 3v2h5V3z',
+    'M0 0h4v8h2V3h4v5h2V0h4v10h-1v2h-5v-1H9V9H7v2H6v1H1v-2H0z',
+    'M0 0h4v5h2V4h1V3h1V2h1V1h1V0h5v1h-1v1h-1v1h-1v1h-1v1h-1v2h1v1h1v1h1v1h1v2H9v-1H8v-1H7V9H6V8H4v4H0z',
+    'M0 0h4v9h8v3H0z', 'M0 0h5v12H0z',
+    'M0 0h4v1h1v1h1v1h1v1h1v1h1V0h4v12H9v-1H8v-1H7V9H6V8H5V7H4v5H0z',
+    'M0 0h13v3H4v1h7v3H4v2h9v3H0z'
+  ];
+  const offsets = [0, 15, 30, 48, 65, 79, 86, 101];
+  const letters = glyphs.map((path, i) => `<path transform="translate(${offsets[i]} 0)" d="${path}" fill-rule="evenodd"/>`).join('');
+  return `<svg viewBox="0 0 121 15" class="hl-logo-svg" role="img" aria-label="Hawkline" shape-rendering="crispEdges">
+    <g transform="translate(4 2) skewX(-14)" fill="#0e1831">${letters}</g>
+    <g transform="translate(4 0) skewX(-14)" fill="#fff1d1">${letters}</g>
   </svg>`;
 }
+
+export const squadronMark = `<svg aria-hidden="true" viewBox="0 0 34 22" shape-rendering="crispEdges"><path fill="#ff8c40" d="M0 3h11l7 5V6h5V4h6V2h5l-6 8h-7l-8 10h-4l4-9H9z"/><path fill="#ffbf66" d="M0 0h12l7 5h-5z"/><path fill="#f9efd2" d="M4 11h5l2 2H6z"/></svg>`;
+export const menuGlyph = (path: string) => `<svg aria-hidden="true" viewBox="0 0 20 20" fill="currentColor" shape-rendering="crispEdges"><path d="${path}" fill-rule="evenodd"/></svg>`;
+export const MENU_ICONS = {
+  sortie: menuGlyph('M2 9h5V6h2V2h2v4h2v3h5v3h-6v3h2v2H6v-2h2v-3H2z'),
+  practice: menuGlyph('M8 1h4v2h4v2h2v4h2v2h-2v4h-2v2h-4v2H8v-2H4v-2H2v-4H0V9h2V5h2V3h4z M6 5v2H4v6h2v2h8v-2h2V7h-2V5z M8 8h4v4H8z'),
+  settings: menuGlyph('M8 1h4v3h2V3h3v3h-1v2h3v4h-3v2h1v3h-3v-1h-2v3H8v-3H6v1H3v-3h1v-2H1V8h3V6H3V3h3v1h2z M7 7v6h6V7z'),
+  hangar: menuGlyph('M1 7h3V5h3V3h6v2h3v2h3v11H1z M4 10v5h12v-5z'),
+  rank: menuGlyph('M2 10h2V8h2V6h2V4h4v2h2v2h2v2h2v4h-3v-2h-3v-2H8v2H5v2H2z M7 15h2v-2h2v2h2v3H7z'),
+  manual: menuGlyph('M1 4h7v1h4V4h7v12h-7v1H8v-1H1z M3 6v8h5V7H7V6z M12 7v7h5V6h-4v1z'),
+  arrow: menuGlyph('M6 2h3v2h2v2h2v2h2v4h-2v2h-2v2H9v2H6v-4h2v-2h2V8H8V6H6z')
+};
 
 export const PIXEL_ICONS = {
   cannon: `<svg viewBox="0 0 16 16" shape-rendering="crispEdges">

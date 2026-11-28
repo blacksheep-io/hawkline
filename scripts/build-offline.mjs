@@ -11,7 +11,14 @@ fs.mkdirSync(outDir, { recursive: true });
 // Read index.html and inline CSS + IIFE JS bundle so it executes cleanly even over file://
 const indexHtml = fs.readFileSync(path.join(rootDir, 'index.html'), 'utf8');
 const cssPath = path.join(rootDir, 'src', 'styles', 'main.css');
-const cssText = fs.existsSync(cssPath) ? fs.readFileSync(cssPath, 'utf8') : '';
+const styles = await esbuild.build({
+  entryPoints: [cssPath],
+  bundle: true,
+  write: false,
+  minify: true,
+  loader: { '.woff': 'dataurl', '.woff2': 'dataurl' }
+});
+const cssText = styles.outputFiles[0].text;
 
 const result = await esbuild.build({
   entryPoints: [path.join(rootDir, 'src', 'main.ts')],
@@ -21,6 +28,7 @@ const result = await esbuild.build({
   target: ['es2022'],
   write: false,
   define: {
+    'import.meta.env.DEV': 'false',
     'import.meta.env.VITE_OFFLINE_BUILD': 'true',
     'import.meta.env.VITE_SUPABASE_URL': '""',
     'import.meta.env.VITE_SUPABASE_ANON_KEY': '""',
@@ -43,16 +51,16 @@ const safeCss = cssText.replace(/<\/style>/gi, '<\\/style>');
 let offlineHtml = indexHtml
   .replace(/<link[^>]*rel=["']manifest["'][^>]*>\s*/gi, '')
   .replace(/<link[^>]*rel=["']icon["'][^>]*>\s*/gi, '')
-  .replace(/<link[^>]*href=["']\.?\/?src\/styles\/main\.css["'][^>]*>\s*/gi, `<style>\n${safeCss}\n</style>\n`)
+  .replace(/<link[^>]*href=["']\.?\/?src\/styles\/main\.css["'][^>]*>\s*/gi, () => `<style>\n${safeCss}\n</style>\n`)
   .replace(/<script[^>]*type=["']module["'][^>]*src=["'][^"']+["'][^>]*><\/script>/gi, '');
 
 if (!offlineHtml.includes(`<style>\n${safeCss}`)) {
-  offlineHtml = offlineHtml.replace('</head>', `<style>\n${safeCss}\n</style>\n</head>`);
+  offlineHtml = offlineHtml.replace('</head>', () => `<style>\n${safeCss}\n</style>\n</head>`);
 }
 
 offlineHtml = offlineHtml.replace(
   '</body>',
-  `<script>\n${safeJs}\n</script>\n</body>`
+  () => `<script>\n${safeJs}\n</script>\n</body>`
 );
 
 fs.writeFileSync(outHtmlPath, offlineHtml, 'utf8');

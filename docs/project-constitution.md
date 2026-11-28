@@ -8,7 +8,7 @@
 
 ## 1. Core Architectural Pillars
 
-1. **Pure TypeScript + Native WebGL 2 + GLSL ES 3.00:** No React, no Three.js, no heavy runtime frameworks. Every matrix transformation, quaternion, projection, frustum cull, shader, voxel mesher, and framebuffer pass is authored transparently for gameplay performance and academic clarity.
+1. **Pixel rendering pipeline.** Three.js draws the aircraft, terrain and structures with custom GLSL materials. Native WebGL 2 draws the sky, ocean, instanced scenery and particles into the same low-resolution color and depth buffers. A fullscreen shader samples individual texels, applies the palette and ordered dithering, and scales the result to the display. The game owns its flight math, mesh generation, culling and camera transforms.
 2. **Coordinate System Convention:** Standard right-handed Y-up 3D world space:
    - `+Y`: Altitude (Up), ocean plane at `y = 0`.
    - `+X`: East (Right), `+Z`: South.
@@ -18,5 +18,6 @@
 4. **Dual Distribution Targets:**
    - **Hosted Edition (`npm run build`):** Modular Vite ES build + PWA service worker + optional Supabase persistence + optional authoritative WebSocket room server.
    - **Offline Academic Edition (`npm run build:offline`):** Self-contained single HTML file (`dist-offline/hawkline-offline.html`) bundled as classic IIFE JS + inline CSS so it runs directly via `file://` with zero network dependencies.
+   - **Local multiplayer.** With `npm run dev`, two browsers can open Multiplayer and join the same room. An empty room code joins PUBLIC. The server runs both flight physics and combat at 60 ticks per second and fills empty seats with AI pilots. For a hosted build, set `VITE_MULTIPLAYER_WS_URL` before building and run the room service with `npm run server`.
 5. **Backward-Compatible Validated Persistence:** Preserves `localStorage.hawk` save progress through strict schema validation and non-destructive v1 → v2 migration.
 6. **Distinct Desktop & Mobile Layouts:** Native multitouch drag steering + 4-button action cluster + safe-area awareness on mobile portrait/landscape; crisp tactical corner clusters & keybind prompts on desktop; full Gamepad API support.
