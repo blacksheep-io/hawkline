@@ -1,6 +1,6 @@
 import { VoxelGrid } from '../assets/voxelMesh';
 import type { MeshGeometryData } from '../renderer';
-import { getTerrainHeight } from '../terrain/worldTerrain';
+import { getTerrainHeight, LANTERN_CAY } from '../terrain/worldTerrain';
 
 export interface ColliderBox {
   id: string;
@@ -103,6 +103,12 @@ export function buildCarrierGeometry(): MeshGeometryData {
 
   // The upper face of y=4 sits at (4 + 0.5 + 0.5) * 2.8 = 14 m.
   const hullMesh = g.buildMesh(2.8, [0, 0.5, 0]);
+  // Identify the flat steel deck in the shared material's dusk light pass.
+  for (let i = 0; i < hullMesh.vertices.length; i += 10) {
+    if (Math.abs(hullMesh.vertices[i + 1] - CARRIER_DECK_Y) < .01 && hullMesh.vertices[i + 4] > .99) {
+      hullMesh.vertices[i + 9] = 1.035;
+    }
+  }
   const paint: number[] = [];
   const paintIndices: number[] = [];
   const baseIndex = hullMesh.vertices.length / 10;
@@ -136,6 +142,28 @@ export function buildCarrierGeometry(): MeshGeometryData {
     stripe(-31, z - 7.5, -18.5, z - 7.5, .38, stripeWhite);
     stripe(-31, z + 7.5, -18.5, z + 7.5, .38, stripeWhite);
     stripe(-31, z - 7.5, -31, z + 7.5, .38, stripeWhite);
+  }
+  // Split-stencil "07" on the bow and a broken inspection circle at bay 07.
+  const glyphs = ['111101101101111','111001010010010'];
+  for (const [digit, bitmap] of glyphs.entries()) {
+    for (let row = 0; row < 5; row++) {
+      for (let col = 0; col < 3; col++) {
+        if (bitmap[row*3+col] !== '1') continue;
+        const x = 4.5 + digit * 3.65 + col, z = -82.8 + row * 1.34;
+        stripe(x, z, x, z+1.20, .93, 0xdadfd9);
+      }
+    }
+  }
+  for (let i = 0; i < 32; i++) {
+    if (i % 8 >= 5) continue;
+    const a = i*Math.PI/16, b = (i+1)*Math.PI/16;
+    stripe(Math.cos(a)*6.8, -74+Math.sin(a)*6.8, Math.cos(b)*6.8, -74+Math.sin(b)*6.8, .24, 0xe5b763);
+  }
+  for (const x of [-12,12]) {
+    for (const z of [-87,-63]) {
+      stripe(x,z,x,z+1.2,.95,hazardBlack);
+      stripe(x,z+.16,x,z+.96,.38,0xffd386);
+    }
   }
   const vertices = new Float32Array(hullMesh.vertices.length + paint.length);
   vertices.set(hullMesh.vertices);
@@ -303,12 +331,22 @@ export function buildTreeGeometry(): MeshGeometryData {
 export function buildLighthouseGeometry(): MeshGeometryData {
   const g = new VoxelGrid();
   g.fillBox(-2, 0, -2, 2, 2, 2, 0x4b5563);
-  for (let y = 3; y <= 14; y++) {
-    const col = Math.floor(y / 3) % 2 === 0 ? 0xf1f5f9 : 0xd62828;
+  for (let y = 3; y <= 13; y++) {
+    const col = y >= 6 && y <= 8 || y >= 11 ? 0xd95c39 : 0xf2dfbb;
     g.fillBox(-1, y, -1, 1, y, 1, col);
   }
-  g.fillBox(-1, 15, -1, 1, 16, 1, 0xffe066, true);
-  g.fillBox(-1, 17, -1, 1, 17, 1, 0x1e293b);
+  g.fillBox(-2, 14, -2, 2, 14, 2, 0x334854);
+  g.fillBox(-1, 15, -1, 1, 16, 1, 0xffda79, true);
+  for (const x of [-1,1]) for (const z of [-1,1]) g.fillBox(x,15,z,x,16,z,0x384754);
+  g.fillBox(-2,17,-2,2,17,2,0xba5233);
+  g.fillBox(-1,18,-1,1,18,1,0xb95132);
+  g.set(0,19,0,0x273a47);
+  // A keeper's house at the foot of the light gives low passes a scale reference.
+  g.fillBox(-5,0,2,-2,2,5,0xe3d4ad);
+  g.fillBox(-6,3,2,-1,3,5,0x9d5038);
+  g.fillBox(-5,4,3,-2,4,4,0xbd6e4c);
+  g.set(-4,1,2,0x548b9d);
+  g.set(-2,1,3,0x614a3c);
   return g.buildMesh(3.2, [0, 0, 0]);
 }
 
@@ -511,12 +549,22 @@ export function buildWorldLayout(): {
     yaw: 0,
     boundingRadius: 60
   });
+  const lanternY = getTerrainHeight(LANTERN_CAY.x, LANTERN_CAY.z);
+  structures.push({id:'lantern-cay-beacon', meshKey:'lighthouse', ...LANTERN_CAY, y:lanternY, yaw:-.3, boundingRadius:62});
+  colliders.push({
+    id: 'lantern-cay-beacon', minX: LANTERN_CAY.x - 6, maxX: LANTERN_CAY.x + 6,
+    minY: lanternY, maxY: lanternY + 62.4, minZ: LANTERN_CAY.z - 6, maxZ: LANTERN_CAY.z + 6
+  });
+  colliders.push({
+    id: 'lantern-keeper-house', minX: LANTERN_CAY.x - 21, maxX: LANTERN_CAY.x - 7,
+    minY: lanternY, maxY: lanternY + 14.4, minZ: LANTERN_CAY.z + 2, maxZ: LANTERN_CAY.z + 16
+  });
 
   // Anchored cargo ships in harbor & sea lane
   for (const [id, x, z, yaw] of [
     ['cargo-1', -490, 480, 0.25],
     ['cargo-2', 420, -680, -0.4],
-    ['cargo-3', -440, -980, 0.1]
+    ['cargo-3', -274, -1100, 0.1]
   ] as const) {
     structures.push({
       id,

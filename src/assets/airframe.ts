@@ -71,6 +71,60 @@ const WINGS: Record<AircraftId, WingStation[]> = {
   bulwark: [[0.62,-1.78,2.68],[1.64,-1.15,2.69],[3.28,-0.68,2.32],[4.72,0.22,1.91],[5.16,0.79,1.52]]
 };
 
+// An oblique inlet lip frames a recessed throat. At chase distance the two tones
+// describe the engine shoulder without requiring an outline pass.
+function addInlet(m: AirframeMesh, x: number, z: number, width: number, p: LiveryPalette): void {
+  const sign = Math.sign(x);
+  const mouth = (u: number, v: number, inset: number): Point =>
+    [x + sign * u * width, -.04 + v * width * .72, z + u * .24 - v * .22 + inset];
+  const rim = [[-.73, .85], [.75, .73], [1., -.5], [-.75, -.8]];
+  for (let i = 0; i < rim.length; i++) {
+    const [u, v] = rim[i], [nextU, nextV] = rim[(i + 1) % 4];
+    m.face([mouth(u,v,0), mouth(nextU,nextV,0), mouth(nextU*.76,nextV*.73,.12),
+      mouth(u*.76,v*.73,.12)], i === 0 ? STEEL : p.bodyDark, [0,0,-1]);
+    m.face([mouth(u,v,0), mouth(u*.80,v*.88,1.18), mouth(nextU*.80,nextV*.88,1.18),
+      mouth(nextU,nextV,0)], i === 0 ? tint(p.body,STEEL,.4) : p.body, [sign*(nextU+u),nextV+v,0]);
+  }
+  m.face(rim.map(([u,v]) => mouth(u*.76, v*.73, .125)), 0x112031, [0,0,-1]);
+}
+
+/** The distant mesh keeps planform, fin count and engine lights; panel seams merge into the wing. */
+function buildDistantAirframe(id: AircraftId, p: LiveryPalette): MeshGeometryData {
+  const m = new AirframeMesh();
+  const mounts = AIRFRAME_MOUNTS[id];
+  const width = id === 'bulwark' ? 1.3 : id === 'viper' ? .73 : .96;
+  const nose = id === 'viper' ? -6.15 : id === 'bulwark' ? -4.86 : -5.40;
+  m.loft(0, [[nose,.08,.04,.04],[-1.8,.16,width*.75,.62],[.65,.17,width,.68],[3.58,.03,width*.68,.36]],
+    (_, side) => side === 0 ? tint(p.body,STEEL,.38) : p.body);
+  m.loft(0,[[-3.2,.55,.14,.10],[-1.9,.78,.55,.42],[-.60,.59,.26,.14]],() => p.canopy);
+  for (const sign of [-1, 1]) {
+    const stations = WINGS[id];
+    const a = stations[0], b = stations[3], c = stations[4];
+    const upper: Point[] = [[sign*a[0],.12,a[1]],[sign*b[0],.12,b[1]],
+      [sign*b[0],.12,b[2]],[sign*a[0],.12,a[2]]];
+    m.face(upper, p.body, UP);
+    m.face(upper, p.bodyDark, DOWN);
+    m.face([[sign*b[0],.12,b[1]],[sign*c[0],.12,c[1]],[sign*c[0],.12,c[2]],[sign*b[0],.12,b[2]]],p.trim,UP);
+    const aft: Point[] = id === 'viper'
+      ? [[sign*.38,.24,-2.9],[sign*1.87,.24,-2.13],[sign*1.87,.24,-1.54],[sign*.38,.24,-1.60]]
+      : [[sign*.52,.24,1.57],[sign*2.8,.24,3.19],[sign*2.8,.24,3.86],[sign*.52,.24,3.57]];
+    m.face(aft, p.body, UP);
+    m.face(aft, p.bodyDark, DOWN);
+  }
+  for (const x of mounts.nozzleX) {
+    const r = mounts.nozzleRadius, z = mounts.nozzleZ;
+    m.loft(x,[[-1.35,-.06,r,r],[1.45,0,r*1.2,r],[z,0,r*.92,r*.87]],() => p.bodyDark);
+    m.loft(x,[[z+.01,0,r*.68,r*.65],[z+.04,0,r*.64,r*.61]],()=>p.exhaust,true);
+    const base = id === 'viper' ? 0 : x;
+    const lean = id === 'viper' ? 0 : Math.sign(x)*.52;
+    const fin: Point[] = [[base,.25,1.45],[base+lean,id==='bulwark'?1.68:2.12,2.6],
+      [base+lean,id==='bulwark'?1.68:2.12,3.18],[base,.25,3.59]];
+    m.face(fin,p.trim,[1,0,0]);
+    m.face(fin,p.trim,[-1,0,0]);
+  }
+  return m.finish();
+}
+
 function addWing(m: AirframeMesh, stations: WingStation[], sign: number, p: LiveryPalette, detailed: boolean): void {
   const topColor = tint(p.body, STEEL, 0.30);
   const trims = detailed ? [0,0.12,0.53,0.73,0.82,1] : [0,0.18,0.80,1];
@@ -132,12 +186,13 @@ function addFin(m: AirframeMesh, x: number, sign: number, z: number, h: number, 
 }
 
 export function buildAircraftGeometry(id: AircraftId, p: LiveryPalette, lod: 0 | 1 = 0): MeshGeometryData {
+  if (lod === 1) return buildDistantAirframe(id, p);
   const m = new AirframeMesh();
   const mounts = AIRFRAME_MOUNTS[id];
   const bright = tint(p.body, STEEL, 0.48);
   const medium = tint(p.body, STEEL, 0.16);
   const fuselageWidth = id === 'bulwark' ? 1.03 : id === 'viper' ? 0.69 : 0.85;
-  const nose = id === 'viper' ? -5.86 : -5.40;
+  const nose = id === 'viper' ? -6.15 : id === 'bulwark' ? -4.86 : -5.40;
   const hullPaint = (segment: number, side: number) => {
     if (segment === 0) return p.bodyDark;
     if (side === 0) return segment === 3 ? medium : bright;
@@ -158,11 +213,11 @@ export function buildAircraftGeometry(id: AircraftId, p: LiveryPalette, lod: 0 |
   });
 
   for (const sign of [-1,1]) {
-    addWing(m,WINGS[id],sign,p,lod===0);
+    addWing(m,WINGS[id],sign,p,true);
     const stabilizer: WingStation[] = id === 'viper' ? [[0.53,-3.0,-1.60],[1.87,-2.13,-1.54]]
       : [[0.52,1.57,3.57],[1.38,2.15,3.71],[id==='falcon'?2.78:2.98,3.19,3.87]];
     addWing(m,stabilizer,sign,p,false);
-    if (lod === 0) {
+    {
       const railX = id === 'bulwark' ? 3.14 : 2.48;
       const railZ = id === 'viper' ? -0.63 : 0.55;
       m.loft(sign*railX,[[railZ-0.43,-0.13,0.07,0.08],[railZ+0.32,-0.19,0.08,0.22],[railZ+0.60,-0.18,0.07,0.16]],()=>INK);
@@ -170,7 +225,24 @@ export function buildAircraftGeometry(id: AircraftId, p: LiveryPalette, lod: 0 |
         [railZ-0.69,-0.35,0.12,0.12],[railZ+0.72,-0.35,0.12,0.12]],(seg)=>seg===1 ? p.trim : STEEL);
       m.face([[sign*(railX-0.32),-0.35,railZ+0.72],[sign*railX,-0.35,railZ+0.10],
         [sign*(railX+0.32),-0.35,railZ+0.72]],p.body,UP);
+      m.face([[sign*railX,-.35,railZ+.1],[sign*railX,-.70,railZ+.74],[sign*railX,-.33,railZ+.72]],p.bodyDark,[sign,0,0]);
     }
+    const intakeX = id === 'bulwark' ? 1.42 : id === 'viper' ? .70 : .98;
+    addInlet(m, sign*intakeX, id === 'bulwark' ? -2.38 : -1.99, id==='viper'?.40:.58, p);
+    const wingTip = WINGS[id][3];
+    m.loft(sign*wingTip[0], [[wingTip[1]+.14,.14,.045,.04],[wingTip[1]+.29,.16,.085,.055]],
+      () => sign < 0 ? 0xff593d : 0x59f2aa, true);
+  }
+
+  // Falcon's dorsal fairing, Viper's long narrow spine, and the Bulwark's twin
+  // engine booms break up the backlit upper silhouette on the outbound chase.
+  const spineX = id === 'bulwark' ? [-1.31, 1.31] : [0];
+  for (const x of spineX) {
+    const wide = id === 'viper' ? .24 : .39;
+    const top = id === 'bulwark' ? .66 : .88;
+    m.loft(x,[[-.70,top-.15,wide*.60,.08],[-.10,top,wide,.18],
+      [1.04,top+.04,wide*.85,.18],[2.42,top-.20,wide*.58,.08]],
+      (seg, side) => side===0 && seg===2 ? p.trim : side===0 ? bright : p.body);
   }
 
   if (id === 'viper') addFin(m,0,1,2.05,2.18,0,p);
@@ -217,10 +289,17 @@ export function buildLandingGearGeometry(): MeshGeometryData {
 }
 
 /** Draw tapered, pulsing exhaust through the shared billboard batch at the model's actual nozzles. */
-export function drawEngineExhaust(particles: ParticleRenderer, model: Float32Array, id: AircraftId, boosting: boolean, time: number): void {
+export function drawEngineExhaust(particles: ParticleRenderer, model: Float32Array, id: AircraftId, boosting: boolean, time: number, idle = false): void {
   const { nozzleX, nozzleZ, nozzleRadius } = AIRFRAME_MOUNTS[id];
   for (const x of nozzleX) {
     const pulse = 0.92 + 0.08*Math.sin(time*29+x*3);
+    if (idle) {
+      const z = nozzleZ + .14;
+      const glow = .70 + .20*Math.sin(time*3.2+x);
+      particles.pushParticle(model[12]+model[0]*x+model[8]*z, model[13]+model[1]*x+model[9]*z,
+        model[14]+model[2]*x+model[10]*z, nozzleRadius*glow, 1, .43, .14, .72);
+      continue;
+    }
     for (let i=3; i>=0; i--) {
       const t = i/3, z = nozzleZ + 0.18 + (boosting ? 1.95 : 0.88)*pulse*t;
       particles.pushParticle(model[12]+model[0]*x+model[8]*z,model[13]+model[1]*x+model[9]*z,

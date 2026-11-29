@@ -154,9 +154,9 @@ export class CameraController {
     const centerY = portrait ? (hangar ? 0.32 : 0.44) : 0.48;
     this.currentFovDeg = 43;
     const tangent = Math.tan(degToRad(this.currentFovDeg) / 2);
-    const viewWidth = hangar ? (portrait ? 13 : 24) : (portrait ? 16 : 30);
+    const viewWidth = hangar ? (portrait ? 12.6 : 21.5) : (portrait ? 16 : 30);
     const distance = Math.max(14, viewWidth / (2 * tangent * aspect));
-    const elevation = hangar ? 0.17 : 0.07;
+    const elevation = hangar ? 0.38 : 0.07;
     const sin = Math.sin(orbitAngle), cos = Math.cos(orbitAngle);
     const rise = Math.sin(elevation), run = Math.cos(elevation);
     const slide = (0.5 - centerX) * 2 * distance * tangent * aspect;

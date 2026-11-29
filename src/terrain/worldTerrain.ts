@@ -10,6 +10,10 @@ const CAYS = [
   [245, -2100, 135, 72], [-620, 670, 140, 110], [620, 520, 115, 75],
 ] as const;
 
+// Lantern Cay breaks the west side of the carrier approach. Split Crown is the
+// natural sightline at the far end of the shipping channel.
+export const LANTERN_CAY = { x: -525, z: -1030 };
+
 /**
  * Deterministic terrain heightfield shared 1-to-1 by 3D mesh generation,
  * GPU coastal ocean shading, physics collision, and AI terrain avoidance.
@@ -81,13 +85,28 @@ export function getTerrainHeight(x: number, z: number): number {
     return rawH * (1 - portBlend) + targetPortH * portBlend;
   }
 
-  if (mask <= 0.02) {
-    return -22 + baseFbm * 14;
+  // A shallow reef shelf wraps the leeward side of Lantern Cay. This same depth
+  // drives the surf and water color, so breakers stay attached to the contour.
+  const cliffBoost = smoothstep(0.08, 0.32, mask);
+  let rawHeight = mask <= .02 ? -22 + baseFbm * 14 : cliffBoost * (18 + mask * (115 + ridge * 240 + baseFbm * 95)) - 6;
+  if (x > -1000 && x < -200 && z > -1400 && z < -780) {
+    const reef = Math.hypot((x + 560) / 305, (z + 1040) / 164) + .08 * Math.sin(z * .04);
+    const shallow = 1 - smoothstep(.78, 1.06, reef);
+    rawHeight = Math.max(rawHeight, -20 + shallow * (15 + baseFbm * 3));
   }
 
-  // Sharp retro coastal cliffs + terraced ridge height
-  const cliffBoost = smoothstep(0.08, 0.32, mask);
-  const rawHeight = cliffBoost * (18 + mask * (115 + ridge * 240 + baseFbm * 95)) - 6;
+  if (z < -2050 && z > -4080 && absX < 1850) {
+    // The western buttress has a long, broken crest. A narrow plug rises on
+    // the east wall. Both read through the haze at the lowest terrain LOD.
+    const erodedX = x + 66 * Math.sin(z * .008) + 32 * Math.sin((x - z) * .011);
+    const westWall = Math.hypot((erodedX + 660) / 840, (z + 3030) / 650);
+    const west = (1 - smoothstep(.13, 1, westWall)) * 465;
+    const spur = Math.max(0, 1 - Math.hypot((erodedX + 895) / 350, (z + 3020) / 285)) * 153;
+    const eastWall = Math.hypot((erodedX - 550) / 690, (z + 3270) / 570);
+    const east = (1 - smoothstep(.06, 1, eastWall)) * 389;
+    const plug = Math.max(0, 1 - Math.hypot((erodedX - 663) / 310, (z + 3330) / 270)) * 212;
+    rawHeight += Math.max(west + spur, east + plug) * (.82 + ridge * .20);
+  }
   return rawHeight;
 }
 
@@ -109,6 +128,9 @@ export function generateTerrainCoastalMap(size = 256): Uint8Array {
 }
 
 function getBiomeColor(height: number, slopeY: number): [number, number, number] {
+  if (height > 405) {
+    return slopeY < .76 ? [.56,.53,.55] : [.57,.62,.53];
+  }
   if (height < 7) {
     // Wet beach / warm coastal sand
     return [0.94, 0.84, 0.60];
@@ -290,5 +312,10 @@ export function buildTerrainChunks(): { chunks: TerrainChunk[]; trees: TreePlace
     }
   }
 
+  // Windbreak and trailing palm spit give the beacon island a distinct profile.
+  for (const [dx,dz] of [[-64,-16],[-36,-20],[-16,15],[12,27],[35,16],[54,8],[76,5],[91,-3],[103,-5]]) {
+    const x = LANTERN_CAY.x + dx, z = LANTERN_CAY.z + dz;
+    trees.push({x, y:getTerrainHeight(x,z)-.55, z, scale:rng.range(1.05,1.44), yaw:rng.range(-.6,.6)});
+  }
   return { chunks, trees };
 }

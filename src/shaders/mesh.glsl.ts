@@ -105,8 +105,22 @@ void main() {
     spec = 0.;
   }
   vec3 lit = base * (ambient * .69 + uSunColor * steppedDiff * .79 + vec3(.08,.077,.085)) * ao + uSunColor * spec;
+  if (vColor.a > 1.02 && vColor.a < 1.05) {
+    // Warm apron lamps catch in the wet non-skid surface beside inspection bay 07.
+    vec2 apron = vec2(abs(vWorldPos.x) - 12., vWorldPos.z + 334.);
+    apron.y = min(abs(apron.y - 11.5), abs(apron.y + 12.5));
+    float pool = exp(-dot(apron * vec2(.16,.09), apron * vec2(.16,.09)));
+    float seams = smoothstep(.16, .65, fract(vWorldPos.z*.48 + sin(vWorldPos.x*1.9)*.19));
+    float dusk = 1. - smoothstep(.32, .57, uSunDir.y);
+    lit += vec3(.37,.19,.056) * pool * (.48+.52*seams) * dusk;
+  }
   // Painted airframes keep readable wing and tail markings under the dusk sky.
-  if (vColor.a > 1.05) lit = max(lit, base * vec3(.66, .63, .62));
+  if (vColor.a > 1.05) {
+    lit = max(lit, base * vec3(.66, .63, .62));
+    // A cool skylight catches outward-facing chines; it also separates dark skins from the sea.
+    float edge = pow(1. - abs(dot(N,V)), 3.) * smoothstep(-.35, .5, N.y);
+    lit += vec3(.065, .085, .10) * edge;
+  }
 
   // Shield & damage hit flash feedback
   if (uShieldAmount > 0.01) {
