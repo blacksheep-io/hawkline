@@ -43,7 +43,9 @@ self.addEventListener('fetch', event => {
   } else if (url.pathname.startsWith(base.pathname + 'assets/') || url.pathname.startsWith(base.pathname + 'icons/') || url.pathname === base.pathname + 'manifest.webmanifest') {
     event.respondWith((async () => {
       const cache = await caches.open(CACHE_NAME);
-      const cached = await cache.match(event.request);
+      // The built assets are the same for every requester. Browsers can add
+      // an Origin header for modules that was absent during precaching.
+      const cached = await cache.match(event.request, {ignoreVary: true});
       if (cached) return cached;
       const response = await fetch(event.request);
       if (response.ok) await cache.put(event.request, response.clone());
