@@ -33,6 +33,7 @@ export interface HawklineSettings {
   invertY: boolean;
   startView: CameraMode;
   quality: QualityPreset;
+  targetFps: 30 | 60;
   weather: WeatherPreset;
   difficulty: AiDifficulty;
   mouseFlight: boolean;
@@ -172,6 +173,7 @@ export function createDefaultProfile(): HawklineProfileV2 {
       invertY: false,
       startView: 'behind',
       quality: 'auto',
+      targetFps: 60,
       weather: 0,
       difficulty: 'veteran',
       mouseFlight: false,
@@ -290,6 +292,7 @@ export function validateAndMigrateProfile(rawV2: unknown, rawLegacy: unknown): H
       out.settings.invertY = typeof s.invertY === 'boolean' ? s.invertY : out.settings.invertY;
       if (VALID_VIEW.has(s.startView as CameraMode)) out.settings.startView = s.startView as CameraMode;
       if (VALID_QUALITY.has(s.quality as QualityPreset)) out.settings.quality = s.quality as QualityPreset;
+      if (s.targetFps === 30 || s.targetFps === 60) out.settings.targetFps = s.targetFps;
       if (s.weather === 0 || s.weather === 1 || s.weather === 2) out.settings.weather = s.weather;
       if (VALID_DIFF.has(s.difficulty as AiDifficulty)) out.settings.difficulty = s.difficulty as AiDifficulty;
       if (typeof s.mouseFlight === 'boolean') out.settings.mouseFlight = s.mouseFlight;

@@ -1,5 +1,6 @@
 import { clamp, forwardFromYawPitch, segmentPointDistanceSq, type Vec3 } from '../math';
 import type { AircraftEntity } from '../physics/flightPhysics';
+import { TARGETING, TARGETING_CONE_HALF_RAD } from './targetingConfig';
 import { getTerrainHeight } from '../terrain/worldTerrain';
 
 export type StreakId = 'shield' | 'drone' | 'repair' | 'jammer';
@@ -83,6 +84,8 @@ export interface MissileEntity {
   damage: number;
   isPlayerShot: boolean;
   trailAccum: number;
+  /** Set after the missile has re-acquired a replacement target exactly once. */
+  reassigned: boolean;
 }
 
 export interface ParticleEntity {
@@ -154,11 +157,34 @@ export interface CombatEvents {
   explosionNearby: boolean;
 }
 
+export interface LockStepEvents {
+  /** Lock slots that reached full lock during this step. */
+  completed: number;
+  /** Lock slots dropped during this step (destroyed, jammed, out of range, grace expired). */
+  lost: number;
+}
+
+interface TrackPoint {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+}
+
+interface RadarContact {
+  id: string;
+  distance: number;
+  inCone: boolean;
+}
+
 const tmpFwd: Vec3 = { x: 0, y: 0, z: 0 };
 
 /**
- * Manages pooled bullets, homing missiles, particles, target lock-on,
- * timed missile evasion + 3x counter-volley, kill-streak abilities, and Raid boss turrets.
+ * Manages pooled bullets, homing missiles, particles, radar-assisted multi-target
+ * lock-on, staggered multi-lock missile salvos, timed missile evasion + 3x
+ * counter-volley, kill-streak abilities, and Raid boss turrets.
  */
 export class CombatSystem {
   readonly bullets: BulletEntity[] = [];
@@ -167,6 +193,10 @@ export class CombatSystem {
   readonly killFeed: KillFeedItem[] = [];
 
   private nextMissileSeq = 1;
+  // Latest simulation participants, cached for lock queries that happen outside
+  // step() (gun assistance, manual pinning). Refreshed every step.
+  private trackedAircraft: readonly AircraftEntity[] = [];
+  private trackedRaidBoss: RaidBossState | null = null;
 
   constructor(maxBullets = 380, maxMissiles = 64, maxParticles = 1400) {
     for (let i = 0; i < maxBullets; i++) {
@@ -210,7 +240,8 @@ export class CombatSystem {
         targetId: null,
         damage: 45,
         isPlayerShot: false,
-        trailAccum: 0
+        trailAccum: 0,
+        reassigned: false
       });
     }
     for (let i = 0; i < maxParticles; i++) {
@@ -342,6 +373,13 @@ export class CombatSystem {
     if (ent.ammo === 0) ent.cannonReloadTimer = 5.0;
 
     forwardFromYawPitch(ent.yaw, ent.pitch, tmpFwd);
+    // Moderate aim assistance toward nearby acquired targets. The blend is partial
+    // and deviation-capped, so tracers trend toward the lead point without
+    // guaranteeing hits — raw forward fire stays fully intact otherwise.
+    const aim = ent.isPlayer ? this.applyGunAssist(ent, tmpFwd) : null;
+    const dirX = aim ? aim.x : tmpFwd.x;
+    const dirY = aim ? aim.y : tmpFwd.y;
+    const dirZ = aim ? aim.z : tmpFwd.z;
     const speed = ent.speed + 840;
     const spread = (ent.isBot ? 0.026 : 0.009) * spreadScale;
 
@@ -355,9 +393,9 @@ export class CombatSystem {
         b.prevX = b.x;
         b.prevY = b.y;
         b.prevZ = b.z;
-        b.vx = (tmpFwd.x + (Math.random() - 0.5) * spread) * speed;
-        b.vy = (tmpFwd.y + (Math.random() - 0.5) * spread) * speed;
-        b.vz = (tmpFwd.z + (Math.random() - 0.5) * spread) * speed;
+        b.vx = (dirX + (Math.random() - 0.5) * spread) * speed;
+        b.vy = (dirY + (Math.random() - 0.5) * spread) * speed;
+        b.vz = (dirZ + (Math.random() - 0.5) * spread) * speed;
         b.life = 1.05;
         b.ownerId = ent.id;
         b.team = ent.team;
@@ -369,12 +407,95 @@ export class CombatSystem {
     return false;
   }
 
+  /**
+   * Blends the firing direction partway toward a lead-predicted intercept on the
+   * best acquired target near the boresight. Returns null when no assist applies.
+   */
+  private applyGunAssist(ent: AircraftEntity, fwd: Readonly<Vec3>): Vec3 | null {
+    const cfg = TARGETING.gunAssist;
+    let bestAngle = cfg.coneHalfRad;
+    let best: TrackPoint | null = null;
+    let bestDist = 0;
+    for (let s = 0; s < ent.lockIds.length; s++) {
+      if (ent.lockProgresses[s] < 0.5) continue;
+      const t = this.resolveTrack(ent, ent.lockIds[s]);
+      if (!t) continue;
+      const dx = t.x - ent.x;
+      const dy = t.y - ent.y;
+      const dz = t.z - ent.z;
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > cfg.range || dist < 1) continue;
+      const dot = clamp((dx * fwd.x + dy * fwd.y + dz * fwd.z) / dist, -1, 1);
+      const angle = Math.acos(dot);
+      if (angle < bestAngle) {
+        bestAngle = angle;
+        best = t;
+        bestDist = dist;
+      }
+    }
+    if (!best) return null;
+
+    // Lead the target by the shell's approximate time of flight.
+    const shellSpeed = ent.speed + 840;
+    const tof = bestDist / shellSpeed;
+    const leadX = best.x + best.vx * tof - ent.x;
+    const leadY = best.y + best.vy * tof - ent.y;
+    const leadZ = best.z + best.vz * tof - ent.z;
+    const leadLen = Math.hypot(leadX, leadY, leadZ) || 1;
+    // Strongest correction dead-centre in the cone, tapering toward its edge.
+    const coneFactor = 1 - bestAngle / cfg.coneHalfRad;
+    const blend = cfg.leadBlend * coneFactor;
+    let mx = fwd.x + (leadX / leadLen - fwd.x) * blend;
+    let my = fwd.y + (leadY / leadLen - fwd.y) * blend;
+    let mz = fwd.z + (leadZ / leadLen - fwd.z) * blend;
+    let mLen = Math.hypot(mx, my, mz) || 1;
+    mx /= mLen;
+    my /= mLen;
+    mz /= mLen;
+    // Hard cap: assisted tracers never stray further than maxDeviationRad.
+    const dev = Math.acos(clamp(mx * fwd.x + my * fwd.y + mz * fwd.z, -1, 1));
+    if (dev > cfg.maxDeviationRad) {
+      const back = cfg.maxDeviationRad / (dev || 1e-6);
+      mx = fwd.x + (mx - fwd.x) * back;
+      my = fwd.y + (my - fwd.y) * back;
+      mz = fwd.z + (mz - fwd.z) * back;
+      mLen = Math.hypot(mx, my, mz) || 1;
+      mx /= mLen;
+      my /= mLen;
+      mz /= mLen;
+    }
+    return { x: mx, y: my, z: mz };
+  }
+
+  /** Resolves a tracked id to a world point plus velocity (jets move, emplacements don't). */
+  private resolveTrack(ent: AircraftEntity, id: string): TrackPoint | null {
+    const jet = this.trackedAircraft.find((a) => a.id === id);
+    if (jet) {
+      if (!this.isHostileFlight(jet, ent.team) || jet.jammerTimer > 0) return null;
+      const f = forwardFromYawPitch(jet.yaw, jet.pitch);
+      return { x: jet.x, y: jet.y, z: jet.z, vx: f.x * jet.speed, vy: f.y * jet.speed, vz: f.z * jet.speed };
+    }
+    const boss = this.trackedRaidBoss;
+    if (boss?.active && ent.team === 0) {
+      if (id === 'raid-core' && boss.phase === 2 && boss.coreHp > 0) {
+        return { x: boss.x, y: boss.y + 72, z: boss.z, vx: 0, vy: 0, vz: 0 };
+      }
+      const t = boss.turrets.find((tr) => tr.id === id && tr.alive);
+      if (t) return { x: t.worldX, y: t.worldY + 4, z: t.worldZ, vx: 0, vy: 0, vz: 0 };
+    }
+    return null;
+  }
+
   fireMissile(ent: AircraftEntity, targetId: string | null, forceFreeCount = 0): boolean {
     if (ent.phase !== 'airborne' && ent.phase !== 'stalled') return false;
-    if (forceFreeCount === 0 && (ent.missileCooldown > 0 || ent.missiles <= 0)) return false;
-
     const isCounterSalvo = forceFreeCount > 0 || ent.counterWindowTimer > 0;
+    if (!isCounterSalvo && (ent.missiles <= 0 || ent.missileCooldown > 0 || ent.salvoQueue.length > 0)) return false;
     const count = forceFreeCount > 0 ? forceFreeCount : ent.counterWindowTimer > 0 ? 3 : 1;
+    if (targetId && this.lockTargetDistance(ent, targetId) > TARGETING.missileRange) {
+      if (ent.isBot) return false;
+      targetId = null;
+    }
+    if (!this.launchMissiles(ent, targetId, count)) return false;
 
     if (!isCounterSalvo) {
       ent.missiles--;
@@ -383,7 +504,10 @@ export class CombatSystem {
       ent.counterWindowTimer = 0;
       ent.missileCooldown = 1.1;
     }
+    return true;
+  }
 
+  private launchMissiles(ent: AircraftEntity, targetId: string | null, count = 1, rail = 0): boolean {
     forwardFromYawPitch(ent.yaw, ent.pitch, tmpFwd);
     const rx = Math.cos(ent.yaw);
     const rz = Math.sin(ent.yaw);
@@ -391,7 +515,7 @@ export class CombatSystem {
 
     let launched = 0;
     for (let s = 0; s < count; s++) {
-      const lateral = count === 1 ? 0 : (s - 1) * 4.5;
+      const lateral = count === 1 ? rail : (s - 1) * 4.5;
       for (let i = 0; i < this.missiles.length; i++) {
         const m = this.missiles[i];
         if (!m.active) {
@@ -416,12 +540,102 @@ export class CombatSystem {
           m.damage = 46;
           m.isPlayerShot = ent.isPlayer;
           m.trailAccum = 0;
+          m.reassigned = false;
           launched++;
           break;
         }
       }
     }
     return launched > 0;
+  }
+
+  /**
+   * Missile-release handler. A completed multi-lock rack launches one staggered
+   * guided missile per locked target inside missile range (deduplicated, ammo
+   * permitting); otherwise a single standard missile fires at the priority lock.
+   * During a timed-evasion counter window this stays a free 3x salvo.
+   */
+  fireMissileSalvo(ent: AircraftEntity, multi = true): boolean {
+    if (ent.phase !== 'airborne' && ent.phase !== 'stalled') return false;
+    const targets = this.launchReadyTargets(ent);
+    if (ent.counterWindowTimer > 0) {
+      return this.fireMissile(ent, targets[0] ?? null, 3);
+    }
+    if (!this.fireMissile(ent, targets[0] ?? null)) return false;
+    if (multi && targets.length > 1 && ent.missiles > 0) {
+      ent.salvoQueue.push(...targets.slice(1, 1 + ent.missiles));
+      ent.salvoTimer = TARGETING.salvoStaggerSec;
+    }
+    return true;
+  }
+
+  hasLaunchReadyLock(ent: AircraftEntity): boolean {
+    return ent.lockIds.some((id, i) => this.isLaunchReady(ent, id, i));
+  }
+
+  private isLaunchReady(ent: AircraftEntity, id: string, index: number): boolean {
+    return ent.lockProgresses[index] >= TARGETING.missileReadyProgress &&
+      this.lockTargetDistance(ent, id) <= TARGETING.missileRange;
+  }
+
+  private launchReadyTargets(ent: AircraftEntity): string[] {
+    const ids = [...new Set(ent.lockIds.filter((id, i) => this.isLaunchReady(ent, id, i)))];
+    const priority = ent.lockedTargetId === null ? -1 : ids.indexOf(ent.lockedTargetId);
+    if (priority > 0) ids.unshift(...ids.splice(priority, 1));
+    return ids;
+  }
+
+  /** Drains staggered multi-lock salvo queues, one missile per tick window. */
+  private processSalvoQueues(aircraft: readonly AircraftEntity[], events: CombatEvents, dt: number): void {
+    for (const ent of aircraft) {
+      if (!ent.salvoQueue.length) continue;
+      if ((ent.phase !== 'airborne' && ent.phase !== 'stalled') || ent.missiles <= 0) {
+        ent.salvoQueue.length = 0;
+        continue;
+      }
+      ent.salvoTimer = Math.max(0, ent.salvoTimer - dt);
+      if (ent.salvoTimer > 1e-6) continue;
+      const targetId = ent.salvoQueue.shift()!;
+      if (!this.isLaunchReady(ent, targetId, ent.lockIds.indexOf(targetId))) continue;
+      if (!this.launchMissiles(ent, targetId, 1, ent.salvoQueue.length % 2 === 0 ? -3 : 3)) continue;
+      ent.missiles--;
+      ent.salvoTimer = TARGETING.salvoStaggerSec;
+      if (ent.isPlayer) events.playerFiredMissile = true;
+    }
+  }
+
+  /** Current distance to a tracked id, or Infinity when it can no longer be tracked. */
+  private lockTargetDistance(ent: AircraftEntity, id: string): number {
+    const track = this.resolveTrack(ent, id);
+    return track ? Math.hypot(track.x - ent.x, track.y - ent.y, track.z - ent.z) : Infinity;
+  }
+
+  private isHostileFlight(jet: AircraftEntity, team: AircraftEntity['team']): boolean {
+    return jet.team !== team && (jet.phase === 'airborne' || jet.phase === 'stalled') && jet.hp > 0;
+  }
+
+  /** Nearest valid hostile within retarget range and ~60° of the missile heading. */
+  private findMissileRetarget(m: MissileEntity, byId: Map<string, AircraftEntity>): AircraftEntity | null {
+    const speed = Math.hypot(m.vx, m.vy, m.vz) || 1;
+    const hx = m.vx / speed;
+    const hy = m.vy / speed;
+    const hz = m.vz / speed;
+    let best: AircraftEntity | null = null;
+    let bestDist: number = TARGETING.missileRetargetRange;
+    for (const jet of byId.values()) {
+      if (!this.isHostileFlight(jet, m.team) || jet.jammerTimer > 0) continue;
+      if (byId.get(m.ownerId)?.salvoQueue.includes(jet.id)) continue;
+      if (this.missiles.some(other => other !== m && other.active && other.ownerId === m.ownerId && other.targetId === jet.id)) continue;
+      const dx = jet.x - m.x;
+      const dy = jet.y - m.y;
+      const dz = jet.z - m.z;
+      const d = Math.hypot(dx, dy, dz);
+      if (d > bestDist || d < 1) continue;
+      if ((dx * hx + dy * hy + dz * hz) / d < 0.5) continue;
+      bestDist = d;
+      best = jet;
+    }
+    return best;
   }
 
   /** Fires a surface-to-air missile from a Raid Boss turret at an airborne player. */
@@ -455,6 +669,7 @@ export class CombatSystem {
         m.damage = 38;
         m.isPlayerShot = false;
         m.trailAccum = 0;
+        m.reassigned = false;
         return;
       }
     }
@@ -475,100 +690,166 @@ export class CombatSystem {
     return true;
   }
 
-  /** Updates lock-on acquisition for an aircraft against enemy jets and Raid turrets. */
+  /**
+   * Radar-assisted multi-lock acquisition. Targets inside the forward cone and
+   * acquisition range become eligible automatically and fill lock slots closest-
+   * threat-first. Existing locks survive briefly outside the cone (grace period)
+   * and drop immediately when a target is destroyed, jammed or out of range.
+   * `lockedTargetId`/`lockProgress` keep mirroring the priority slot for the HUD,
+   * audio and netcode.
+   */
   updateTargetLock(
     ent: AircraftEntity,
     aircraft: readonly AircraftEntity[],
     raidBoss: RaidBossState | null,
     dt: number
-  ): boolean {
+  ): LockStepEvents {
+    const events: LockStepEvents = { completed: 0, lost: 0 };
+    this.trackedAircraft = aircraft;
+    this.trackedRaidBoss = raidBoss;
+
     if (ent.phase !== 'airborne' && ent.phase !== 'stalled') {
+      events.lost = ent.lockIds.length;
+      ent.lockIds.length = 0;
+      ent.lockProgresses.length = 0;
+      ent.lockGraceTimers.length = 0;
+      ent.pinnedTargetId = null;
       ent.lockedTargetId = null;
       ent.lockProgress = 0;
-      return false;
+      return events;
     }
 
+    const contacts = this.radarContacts(ent);
+    const seen = new Map(contacts.map(contact => [contact.id, contact]));
+    if (ent.pinnedTargetId && !seen.has(ent.pinnedTargetId)) ent.pinnedTargetId = null;
+    const rate = (TARGETING.lockSpeed[ent.spec.id] ?? 1) / TARGETING.lockDurationSec;
+    const slots: Array<RadarContact & {progress: number; grace: number; wasComplete: boolean}> = [];
+    for (let i = 0; i < ent.lockIds.length; i++) {
+      const contact = seen.get(ent.lockIds[i]);
+      const grace = contact?.inCone ? TARGETING.retentionGraceSec : ent.lockGraceTimers[i] - dt;
+      if (!contact || grace <= 1e-6) {
+        events.lost++;
+        continue;
+      }
+      const progress = ent.lockProgresses[i] + (contact.inCone ? dt * rate : 0);
+      slots.push({...contact, progress, grace, wasComplete: ent.lockProgresses[i] === 1});
+    }
+
+    for (const contact of contacts) {
+      if (!contact.inCone || slots.some(slot => slot.id === contact.id)) continue;
+      if (slots.length < TARGETING.maxLocks) {
+        slots.push({...contact, progress: dt * rate, grace: TARGETING.retentionGraceSec, wasComplete: false});
+        continue;
+      }
+      let farthest = -1;
+      let distance = 0;
+      for (let i = 0; i < slots.length; i++) {
+        const slot = slots[i];
+        if (!slot.inCone || slot.id === ent.pinnedTargetId || slot.distance <= distance) continue;
+        farthest = i;
+        distance = slot.distance;
+      }
+      const pinned = contact.id === ent.pinnedTargetId;
+      if (farthest >= 0 && (pinned || contact.distance < distance * TARGETING.replacementDistanceRatio)) {
+        slots[farthest] = {...contact, progress: dt * rate, grace: TARGETING.retentionGraceSec, wasComplete: false};
+        events.lost++;
+      }
+    }
+
+    slots.sort((a, b) => a.distance - b.distance);
+    ent.lockIds.length = ent.lockProgresses.length = ent.lockGraceTimers.length = slots.length;
+    slots.forEach((slot, i) => {
+      const progress = slot.progress >= 1 - 1e-6 ? 1 : slot.progress;
+      if (progress === 1 && !slot.wasComplete) events.completed++;
+      ent.lockIds[i] = slot.id;
+      ent.lockProgresses[i] = progress;
+      ent.lockGraceTimers[i] = slot.grace;
+    });
+    this.updatePriority(ent);
+    return events;
+  }
+
+  private radarContacts(ent: AircraftEntity): RadarContact[] {
     forwardFromYawPitch(ent.yaw, ent.pitch, tmpFwd);
-    let bestId: string | null = null;
-    let bestAngle = 0.34; // ~19.5 degree cone
-
-    const consider = (id: string, tx: number, ty: number, tz: number, jammed: boolean) => {
-      if (jammed) return;
-      const dx = tx - ent.x;
-      const dy = ty - ent.y;
-      const dz = tz - ent.z;
-      const d = Math.hypot(dx, dy, dz);
-      if (d > 1650 || d < 20) return;
-      const dot = clamp((dx * tmpFwd.x + dy * tmpFwd.y + dz * tmpFwd.z) / d, -1, 1);
-      const angle = Math.acos(dot);
-      if (angle < bestAngle) {
-        bestAngle = angle;
-        bestId = id;
+    const coneDot = Math.cos(TARGETING_CONE_HALF_RAD);
+    const contacts: RadarContact[] = [];
+    const consider = (id: string, x: number, y: number, z: number) => {
+      const dx = x - ent.x, dy = y - ent.y, dz = z - ent.z;
+      const distance = Math.hypot(dx, dy, dz);
+      if (distance > TARGETING.acquisitionRange || distance < TARGETING.minEngageRange) return;
+      const inCone = (dx * tmpFwd.x + dy * tmpFwd.y + dz * tmpFwd.z) >= coneDot * distance;
+      if (inCone && TARGETING.terrainOcclusion) {
+        const samples = Math.ceil(distance / TARGETING.terrainSampleSpacing);
+        for (let i = 1; i < samples; i++) {
+          const t = i / samples;
+          if (getTerrainHeight(ent.x + dx * t, ent.z + dz * t) >= ent.y + dy * t) return;
+        }
       }
+      if (!contacts.some(contact => contact.id === id)) contacts.push({id, distance, inCone});
     };
-
-    for (let i = 0; i < aircraft.length; i++) {
-      const other = aircraft[i];
-      if (other.team === ent.team) continue;
-      if (other.phase !== 'airborne' && other.phase !== 'stalled') continue;
-      consider(other.id, other.x, other.y, other.z, other.jammerTimer > 0);
+    for (const jet of this.trackedAircraft) {
+      if (this.isHostileFlight(jet, ent.team) && jet.jammerTimer <= 0) consider(jet.id, jet.x, jet.y, jet.z);
     }
-
-    if (raidBoss && raidBoss.active && ent.team === 0) {
-      let aliveTurrets = 0;
-      for (const t of raidBoss.turrets) {
-        if (!t.alive) continue;
-        aliveTurrets++;
-        consider(t.id, t.worldX, t.worldY + 4, t.worldZ, false);
+    const boss = this.trackedRaidBoss;
+    if (boss?.active && ent.team === 0) {
+      for (const turret of boss.turrets) {
+        if (turret.alive) consider(turret.id, turret.worldX, turret.worldY + 4, turret.worldZ);
       }
-      if (raidBoss.phase === 2 || aliveTurrets <= 2) {
-        consider('raid-core', raidBoss.x, raidBoss.y + 70, raidBoss.z, false);
+      if (boss.phase === 2 && boss.coreHp > 0) consider('raid-core', boss.x, boss.y + 72, boss.z);
+    }
+    return contacts.sort((a, b) => a.distance - b.distance);
+  }
+
+  private updatePriority(ent: AircraftEntity): void {
+    const pinned = ent.pinnedTargetId ? ent.lockIds.indexOf(ent.pinnedTargetId) : -1;
+    const index = ent.pinnedTargetId ? pinned : 0;
+    ent.lockedTargetId = ent.pinnedTargetId ?? ent.lockIds[0] ?? null;
+    ent.lockProgress = ent.lockProgresses[index] ?? 0;
+  }
+
+  /**
+   * Manually prioritizes a target (target-cycle key or a tapped HUD indicator).
+   * A contact outside the cone acts as a steering cue. Only in-cone contacts
+   * can occupy a lock slot and start acquiring.
+   */
+  pinTarget(ent: AircraftEntity, targetId: string): boolean {
+    if (ent.phase !== 'airborne' && ent.phase !== 'stalled') return false;
+    const contact = this.radarContacts(ent).find(candidate => candidate.id === targetId);
+    if (!contact) return false;
+    const currentIndex = ent.lockIds.indexOf(targetId);
+    if (currentIndex === -1 && contact.inCone) {
+      let slot = ent.lockIds.length;
+      if (slot >= TARGETING.maxLocks) {
+        slot = 0;
+        let farDist = -1;
+        for (let s = 0; s < ent.lockIds.length; s++) {
+          const d = this.lockTargetDistance(ent, ent.lockIds[s]);
+          if (d > farDist) {
+            farDist = d;
+            slot = s;
+          }
+        }
       }
+      ent.lockIds[slot] = targetId;
+      ent.lockProgresses[slot] = 0;
+      ent.lockGraceTimers[slot] = TARGETING.retentionGraceSec;
     }
-
-    const wasLocked = ent.lockProgress >= 1.0;
-    if (bestId && bestId === ent.lockedTargetId) {
-      const lockSpeed = ent.spec.id === 'viper' ? 1.55 : 1.35;
-      ent.lockProgress = Math.min(1, ent.lockProgress + lockSpeed * dt);
-    } else {
-      ent.lockedTargetId = bestId;
-      ent.lockProgress = bestId ? 0.05 : 0;
-    }
-
-    return !wasLocked && ent.lockProgress >= 1.0;
+    ent.pinnedTargetId = targetId;
+    this.updatePriority(ent);
+    return true;
   }
 
   cycleTarget(ent: AircraftEntity, aircraft: readonly AircraftEntity[], raidBoss: RaidBossState | null): void {
-    const candidates: Array<{ id: string; dist: number }> = [];
-    for (const other of aircraft) {
-      if (other.team === ent.team) continue;
-      if (other.phase !== 'airborne' && other.phase !== 'stalled') continue;
-      if (other.jammerTimer > 0) continue;
-      const d = Math.hypot(other.x - ent.x, other.y - ent.y, other.z - ent.z);
-      if (d < 2400) candidates.push({ id: other.id, dist: d });
-    }
-    if (raidBoss && raidBoss.active && ent.team === 0) {
-      for (const t of raidBoss.turrets) {
-        if (t.alive) {
-          candidates.push({
-            id: t.id,
-            dist: Math.hypot(t.worldX - ent.x, t.worldY - ent.y, t.worldZ - ent.z)
-          });
-        }
-      }
-      if (raidBoss.phase === 2) {
-        candidates.push({
-          id: 'raid-core',
-          dist: Math.hypot(raidBoss.x - ent.x, raidBoss.y + 70 - ent.y, raidBoss.z - ent.z)
-        });
-      }
-    }
+    this.trackedAircraft = aircraft;
+    this.trackedRaidBoss = raidBoss;
+    const candidates = this.radarContacts(ent).filter(contact =>
+      contact.inCone || contact.id === ent.pinnedTargetId || ent.lockIds.includes(contact.id)
+    );
     if (candidates.length === 0) return;
-    candidates.sort((a, b) => a.dist - b.dist);
-    const curIdx = candidates.findIndex((c) => c.id === ent.lockedTargetId);
+    const current = ent.pinnedTargetId ?? ent.lockedTargetId;
+    const curIdx = candidates.findIndex((c) => c.id === current);
     const next = candidates[(curIdx + 1) % candidates.length];
-    ent.lockedTargetId = next.id;
-    ent.lockProgress = 0.25;
+    this.pinTarget(ent, next.id);
   }
 
   private applyAircraftDamage(
@@ -628,6 +909,8 @@ export class CombatSystem {
     score: [number, number],
     dt: number
   ): CombatEvents {
+    this.trackedAircraft = aircraft;
+    this.trackedRaidBoss = raidBoss;
     const events: CombatEvents = {
       playerFiredGun: false,
       playerFiredMissile: false,
@@ -718,6 +1001,9 @@ export class CombatSystem {
       this.killFeed[i].age += dt;
       if (this.killFeed[i].age > 6.5) this.killFeed.splice(i, 1);
     }
+
+    // Staggered multi-lock missile racks
+    this.processSalvoQueues(aircraft, events, dt);
 
     // --- BULLETS (SWEPT SEGMENT COLLISION) ---
     for (let i = 0; i < this.bullets.length; i++) {
@@ -854,14 +1140,14 @@ export class CombatSystem {
 
       if (m.targetId) {
         const jet = byId.get(m.targetId);
-        if (jet && (jet.phase === 'airborne' || jet.phase === 'stalled') && jet.jammerTimer <= 0) {
+        if (jet && this.isHostileFlight(jet, m.team) && jet.jammerTimer <= 0) {
           targetJet = jet;
           tx = jet.x;
           ty = jet.y;
           tz = jet.z;
           hasTarget = true;
-        } else if (raidBoss && raidBoss.active) {
-          if (m.targetId === 'raid-core' && raidBoss.phase === 2) {
+        } else if (raidBoss?.active && m.team === 0) {
+          if (m.targetId === 'raid-core' && raidBoss.phase === 2 && raidBoss.coreHp > 0) {
             targetCore = true;
             tx = raidBoss.x;
             ty = raidBoss.y + 72;
@@ -880,12 +1166,47 @@ export class CombatSystem {
         }
       }
 
+      // A lost airframe can trigger one reassignment. Jamming breaks guidance
+      // entirely and never causes the missile to snap to a second aircraft.
+      if (!hasTarget && m.targetId && !m.reassigned) {
+        const lost = byId.get(m.targetId);
+        const raidTarget = m.targetId === 'raid-core' || raidBoss?.turrets.some(t => t.id === m.targetId);
+        if (!raidTarget && (!lost || lost.phase === 'destroyed' || lost.phase === 'ejected')) {
+          m.reassigned = true;
+          const cand = this.findMissileRetarget(m, byId);
+          if (cand) {
+            m.targetId = cand.id;
+            targetJet = cand;
+            tx = cand.x;
+            ty = cand.y;
+            tz = cand.z;
+            hasTarget = true;
+          }
+        }
+      }
+
+      const trackDistance = hasTarget ? Math.hypot(tx - m.x, ty - m.y, tz - m.z) : 0;
+      const beyondSeeker = trackDistance > TARGETING.missileRange && !m.ownerId.startsWith('turret');
+      if (!hasTarget || beyondSeeker) {
+        hasTarget = false;
+        m.targetId = null;
+        targetJet = null;
+        targetTurret = null;
+        targetCore = false;
+      }
       if (hasTarget) {
+        if (targetJet) {
+          const t = Math.min(TARGETING.missileLeadSeconds, trackDistance / m.speed * 0.65);
+          const forward = forwardFromYawPitch(targetJet.yaw, targetJet.pitch, tmpFwd);
+          tx += forward.x * targetJet.speed * t;
+          ty += forward.y * targetJet.speed * t;
+          tz += forward.z * targetJet.speed * t;
+        }
         const dx = tx - m.x;
         const dy = ty - m.y;
         const dz = tz - m.z;
         const dist = Math.hypot(dx, dy, dz) || 1;
-        const turnGain = Math.min(1, 2.75 * dt);
+        const turnGain = 1 - Math.exp(-TARGETING.missileTurnGain * dt);
         m.vx += ((dx / dist) * m.speed - m.vx) * turnGain;
         m.vy += ((dy / dist) * m.speed - m.vy) * turnGain;
         m.vz += ((dz / dist) * m.speed - m.vz) * turnGain;
@@ -941,34 +1262,27 @@ export class CombatSystem {
             continue;
           }
         }
+      }
 
-        // Direct impact check via swept segment
-        const hitDistSq = segmentPointDistanceSq(
-          m.prevX,
-          m.prevY,
-          m.prevZ,
-          m.x,
-          m.y,
-          m.z,
-          targetJet.x,
-          targetJet.y,
-          targetJet.z
+      // An unguided round can still score a real hit when its straight path
+      // crosses an enemy. It never acquires a target or triggers evasion rings.
+      const hitAircraft = hasTarget ? (
+        targetJet && this.missileHitsAircraft(m, targetJet, 16) ? targetJet : null
+      ) : aircraft.find(jet => this.isHostileFlight(jet, m.team) && this.missileHitsAircraft(m, jet, 12));
+      if (hitAircraft) {
+        const attacker = byId.get(m.ownerId) ?? null;
+        this.applyAircraftDamage(
+          hitAircraft,
+          m.damage,
+          attacker,
+          attacker?.callsign ?? (m.ownerId.startsWith('turret') ? 'AEGIS CITADEL' : 'HOSTILE'),
+          'MSL',
+          score,
+          events
         );
-        if (hitDistSq <= 16 * 16) {
-          const attacker = byId.get(m.ownerId) ?? null;
-          this.applyAircraftDamage(
-            targetJet,
-            m.damage,
-            attacker,
-            attacker?.callsign ?? (m.ownerId.startsWith('turret') ? 'AEGIS CITADEL' : 'HOSTILE'),
-            'MSL',
-            score,
-            events
-          );
-          this.spawnExplosion(m.x, m.y, m.z, 26, 1.05);
-          m.active = false;
-          events.explosionNearby = true;
-        }
+        this.spawnExplosion(m.x, m.y, m.z, 26, 1.05);
+        m.active = false;
+        events.explosionNearby = true;
       } else if (targetTurret) {
         const dist = Math.hypot(targetTurret.worldX - m.x, targetTurret.worldY + 4 - m.y, targetTurret.worldZ - m.z);
         if (dist <= 20) {
@@ -1015,5 +1329,9 @@ export class CombatSystem {
     }
 
     return events;
+  }
+
+  private missileHitsAircraft(m: MissileEntity, jet: AircraftEntity, radius: number): boolean {
+    return segmentPointDistanceSq(m.prevX, m.prevY, m.prevZ, m.x, m.y, m.z, jet.x, jet.y, jet.z) <= radius * radius;
   }
 }

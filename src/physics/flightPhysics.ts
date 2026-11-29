@@ -21,6 +21,8 @@ export interface PilotInput {
   snapRoll: boolean;
   fireCannon: boolean;
   fireMissile: boolean;
+  missileHeld?: boolean;
+  fireMultiMissile?: boolean;
   eject: boolean;
 }
 
@@ -92,6 +94,15 @@ export interface AircraftEntity {
   missileCooldown: number;
   missileReloadTimer: number;
 
+  // Multi-lock radar acquisition (see combat/targetingConfig.ts for balance values).
+  // lockIds/lockProgresses/lockGraceTimers are parallel arrays, one entry per lock slot.
+  lockIds: string[];
+  lockProgresses: number[]; // 0..1 per slot
+  lockGraceTimers: number[]; // seconds remaining outside the cone per slot
+  pinnedTargetId: string | null; // manual priority target (cycle key / HUD tap)
+  salvoQueue: string[]; // targets awaiting staggered multi-lock missile launch
+  salvoTimer: number; // countdown to next staggered launch
+  // lockedTargetId/lockProgress mirror the priority slot for HUD, audio and netcode.
   lockedTargetId: string | null;
   lockProgress: number; // 0..1
   hitFlash: number;
@@ -210,6 +221,13 @@ export function createAircraftEntity(opts: {
     missileCooldown: 0,
     missileReloadTimer: 0,
 
+    lockIds: [],
+    lockProgresses: [],
+    lockGraceTimers: [],
+    pinnedTargetId: null,
+    salvoQueue: [],
+    salvoTimer: 0,
+
     lockedTargetId: null,
     lockProgress: 0,
     hitFlash: 0,
@@ -261,6 +279,12 @@ export function placeAircraftForSpawn(
   ent.missileReloadTimer = 0;
   ent.boostFuel = 1;
   ent.boosting = false;
+  ent.lockIds.length = 0;
+  ent.lockProgresses.length = 0;
+  ent.lockGraceTimers.length = 0;
+  ent.pinnedTargetId = null;
+  ent.salvoQueue.length = 0;
+  ent.salvoTimer = 0;
   ent.lockedTargetId = null;
   ent.lockProgress = 0;
   ent.hitFlash = 0;

@@ -20,6 +20,15 @@ export function sampleAircraft(jet: AircraftEntity) {
   };
 }
 
+// Full radar data travels only to the pilot it belongs to.
+export function sampleRadar(jet: AircraftEntity) {
+  return {
+    lockIds: jet.lockIds, lockProgresses: jet.lockProgresses.map(progress => Math.floor(progress * 100) / 100),
+    lockGraceTimers: jet.lockGraceTimers, pinnedTargetId: jet.pinnedTargetId,
+    missileCooldown: jet.missileCooldown, salvoQueue: jet.salvoQueue
+  };
+}
+
 export interface RoomFrame {
   type: 'snapshot';
   players: ReturnType<typeof sampleAircraft>[];
@@ -28,6 +37,7 @@ export interface RoomFrame {
   complete: boolean;
   feed: KillFeedItem[];
   bullets: Pick<BulletEntity, 'x' | 'y' | 'z' | 'vx' | 'vy' | 'vz' | 'team'>[];
-  missiles: Pick<MissileEntity, 'x' | 'y' | 'z' | 'yaw' | 'pitch'>[];
+  missiles: Pick<MissileEntity, 'id' | 'ownerId' | 'targetId' | 'x' | 'y' | 'z' | 'yaw' | 'pitch'>[];
   particles: Pick<ParticleEntity, 'x' | 'y' | 'z' | 'size' | 'r' | 'g' | 'b' | 'a'>[];
+  radar?: ReturnType<typeof sampleRadar>;
 }

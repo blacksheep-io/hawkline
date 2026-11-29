@@ -278,6 +278,83 @@ button:focus-visible, input:focus-visible {
   margin-bottom: 4px;
 }
 
+.sortie-action { display: grid; gap: 3px; }
+.sortie-action small { font: bold 10px "Courier New", monospace; letter-spacing: .14em; }
+.sortie-brief {
+  position: fixed; width: min(345px, 40vw); left: 3.5%; top: max(110px, 23%);
+  padding: 14px; background: #15233a; border-top: 3px solid var(--accent);
+  animation: report-enter .2s ease-out both;
+}
+.sortie-brief header, .flight-report > header, .contact-log > header, .sortie-brief footer,
+.report-rewards, .flight-report footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sortie-brief header { color: var(--cyan); font-size: 11px; }
+.sortie-brief header svg { width: 15px; height: 15px; }
+.sortie-brief header span { margin-left: auto; color: var(--muted); font: bold 11px "Courier New", monospace; }
+.sortie-brief h2 { margin: 11px 0; font: 25px var(--pixel); color: var(--text); }
+.brief-route { display: grid; grid-template-columns: 96px 1fr; gap: 16px; align-items: center; }
+.brief-route canvas { display: block; width: 100%; border: 1px solid #617789; image-rendering: pixelated; }
+.brief-route ol { display: grid; list-style: none; padding: 0; margin: 0; gap: 10px; }
+.brief-route small, .brief-route b { display: block; }
+.brief-route small { color: var(--accent-bright); font: bold 10px "Courier New", monospace; }
+.brief-route b { font: 12px var(--pixel); margin-top: 3px; text-transform: uppercase; }
+.sortie-brief footer { border-top: 1px solid #516178; margin-top: 11px; padding-top: 9px; }
+.sortie-brief footer > span { font: bold 10px "Courier New", monospace; color: var(--muted); }
+.sortie-brief footer > b { font-size: 12px; }
+.sortie-objective {
+  position: fixed; top: calc(49px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%);
+  border-left: 3px solid var(--accent); padding: 5px 9px; color: var(--text); white-space: nowrap;
+  font: bold 12px "Courier New", monospace;
+}
+.report-wrap { background: #0b122ab0; }
+.flight-report {
+  pointer-events: auto; width: min(540px, 100%); padding: clamp(14px, 2.2vw, 26px); overflow-y: auto;
+  max-height: 100%; background: #141f36; border-top: 4px solid var(--accent);
+  animation: report-enter .24s ease-out both;
+}
+.flight-report > header { color: var(--muted); font: bold 12px "Courier New", monospace; padding-bottom: 10px;
+  border-bottom: 1px solid #53627d; }
+.flight-report > header span:first-child { display: flex; align-items: center; gap: 9px; color: var(--text); }
+.flight-report > header svg { width: 30px; height: 20px; color: var(--accent); }
+.report-heading { margin: 18px 0; }
+.report-heading h2 { margin: 8px 0 0; font: clamp(21px, 4vw, 36px) var(--pixel); line-height: 1.15; }
+.report-status { color: #ffa07d; font: 13px var(--pixel); }
+.report-status.won { color: #83dda3; }
+.contact-log { background: #0d182c; border: 1px solid #4a6077; padding: 10px 12px 2px; }
+.contact-log > header { border-bottom: 1px solid #3c5066; padding-bottom: 7px; color: var(--cyan); font: bold 11px "Courier New", monospace; }
+.contact-line { display: grid; grid-template-columns: 1fr auto 40px; gap: 10px; align-items: center;
+  padding: 7px 0; font: 12px var(--pixel); }
+.contact-line + .contact-line { border-top: 1px solid #2e4057; }
+.contact-line small { display: block; color: var(--muted); margin-top: 3px; font: bold 11px "Courier New", monospace; }
+.contact-line span, .contact-line time { font: bold 11px "Courier New", monospace; color: var(--accent-bright); }
+.contact-line time { color: var(--muted); text-align: right; }
+.report-stats { display: grid; grid-template-columns: repeat(3, 1fr); margin: 12px 0; }
+.report-stats > div + div { padding-left: 12px; border-left: 1px solid #4b5870; }
+.report-stats dt { color: var(--muted); font: bold 10px "Courier New", monospace; }
+.report-stats dd { margin: 3px 0; font: 21px var(--pixel); }
+.report-rewards { padding: 10px 0; border-block: 1px solid #52627b; justify-content: flex-start; gap: 20px;
+  color: var(--cyan); font: 17px var(--pixel); }
+.report-rewards strong:last-child { color: var(--accent-bright); }
+.report-notes { margin: 10px 0; padding-left: 15px; font: bold 12px/1.4 "Courier New", monospace; }
+.flight-report footer { margin-top: 12px; }
+.flight-report footer button { flex: 1; min-height: 44px; font-size: 14px; }
+@keyframes report-enter { from { opacity: 0; translate: 0 6px; } to { opacity: 1; translate: 0 0; } }
+@media (max-aspect-ratio: 1/1) {
+  .sortie-brief { width: min(calc(100% - 28px), 375px); left: 50%; transform: translateX(-50%); top: max(102px, 14%); padding: 11px; }
+  .sortie-brief h2 { font-size: 22px; margin: 7px 0; }
+  .brief-route { grid-template-columns: 80px 1fr; gap: 14px; }
+  .sortie-objective { top: calc(58px + env(safe-area-inset-top)); left: auto; right: 9px; transform: none; font-size: 10px; }
+}
+@media (max-height: 510px) and (min-aspect-ratio: 1/1) {
+  .sortie-brief { top: 54px; left: 14%; width: 270px; padding: 8px 10px; }
+  .sortie-brief h2 { font-size: 17px; margin: 5px 0; }
+  .brief-route { grid-template-columns: 55px 1fr; gap: 10px; }
+  .brief-route ol { gap: 3px; }
+  .sortie-brief footer { margin-top: 5px; padding-top: 5px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .flight-report, .sortie-brief { animation: none; }
+}
+
 /* Main Menu */
 .hl-overlay-screen {
   position: fixed;
@@ -587,6 +664,7 @@ button:focus-visible, input:focus-visible {
 }
 
 .hud-perf-panel {
+  white-space: pre-line;
   position: fixed;
   top: calc(106px + env(safe-area-inset-top));
   left: calc(10px + env(safe-area-inset-left));
@@ -595,6 +673,25 @@ button:focus-visible, input:focus-visible {
   line-height: 1.4;
   color: var(--cyan);
 }
+
+.hud-radar-state {
+  position: fixed;
+  bottom: calc(121px + env(safe-area-inset-bottom));
+  left: calc(12px + env(safe-area-inset-left));
+  padding: 5px 8px;
+  width: 210px;
+  font-size: 10px;
+  display: grid;
+  gap: 5px;
+  color: var(--cream, #fff0cc);
+}
+.hud-radar-state[hidden] { display: none; }
+.hud-radar-row { display: flex; justify-content: space-between; gap: 6px; white-space: nowrap; }
+#hud-lock-count, #hud-lock-event { color: #a9f8ae; }
+#hud-lock-event.lost { color: #ff8a7b; }
+.hud-missile-status { color: #ffbc74; }
+#m-btn-msl.salvo-armed { border-color: #a9f8ae; color: #a9f8ae; background: #203f3d; }
+#m-btn-msl.missile-cooling svg { opacity: .55; }
 
 /* Desktop Bottom Clusters */
 .hud-desktop-left {
@@ -808,6 +905,13 @@ button:focus-visible, input:focus-visible {
   .hud-killfeed-item:nth-child(n+3) { display: none; }
   .hud-warning-line { top: 43%; max-width: 92vw; text-align: center; font-size: 14px; white-space: normal; }
   .hud-perf-panel { top: 18%; }
+  .hud-radar-state {
+    bottom: calc(61px + env(safe-area-inset-bottom) + 5 * clamp(27px, 7.3vw, 36px));
+    right: calc(12px + env(safe-area-inset-right));
+    left: auto;
+    width: 158px;
+    font-size: 9px;
+  }
 }
 @media (max-height: 500px) and (min-aspect-ratio: 1/1) and (pointer: coarse) {
   .hud-mobile-cluster { --step: 24px; bottom: calc(52px + env(safe-area-inset-bottom)); }
@@ -817,6 +921,7 @@ button:focus-visible, input:focus-visible {
   .hud-mobile-health { bottom: calc(141px + env(safe-area-inset-bottom)); }
   .hud-mobile-streaks { left: calc(114px + env(safe-area-inset-left)); top: 25%; flex-direction: row; }
   .hud-tutorial-box, .hud-boss-bar { top: calc(40px + env(safe-area-inset-top)); }
+  .hud-radar-state { bottom: calc(175px + env(safe-area-inset-bottom)); }
 }
 @media (max-width: 600px) {
   .hl-modal { padding: 12px; max-height: 100%; }

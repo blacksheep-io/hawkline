@@ -15,6 +15,9 @@ export class PixelScene {
   readonly target = new WebGLRenderTarget(480, 270, {
     minFilter: NearestFilter, magFilter: NearestFilter, generateMipmaps: false, samples: 0
   });
+  private readonly inkTarget = new WebGLRenderTarget(480, 270, {
+    minFilter: NearestFilter, magFilter: NearestFilter, depthBuffer: false, generateMipmaps: false, samples: 0
+  });
   private readonly renderer: WebGLRenderer;
   private readonly world = new Scene();
   private readonly camera = new PerspectiveCamera();
@@ -151,9 +154,15 @@ export class PixelScene {
     uniforms.uDamageVignette.value = damage;
     uniforms.uCounterPulse.value = counter;
     this.renderer.resetState();
-    this.renderer.setRenderTarget(null);
-    this.renderer.setViewport(0, 0, width, height);
+    // Resolve the inks once per world pixel. The hardware blit covers high-DPI
+    // phones without paying for a palette lookup at every physical display pixel.
+    this.inkTarget.setSize(this.target.width, this.target.height);
+    this.renderer.setRenderTarget(this.inkTarget);
     this.renderer.render(this.screen, this.camera);
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, this.target.width, this.target.height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
   }
 
   dispose(): void {
@@ -164,6 +173,7 @@ export class PixelScene {
     this.palette.swatches.dispose();
     this.triangle.dispose();
     this.target.dispose();
+    this.inkTarget.dispose();
     this.renderer.dispose();
   }
 }

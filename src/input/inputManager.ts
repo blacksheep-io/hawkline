@@ -1,4 +1,5 @@
 import { clamp } from '../math';
+import { TARGETING } from '../combat/targetingConfig';
 import type { PilotInput } from '../physics/flightPhysics';
 
 export interface KeyBindings {
@@ -37,6 +38,7 @@ export interface InputActions {
   pilot: PilotInput;
   toggleCameraPressed: boolean;
   cycleTargetPressed: boolean;
+  selectTargetId: string | null;
   pausePressed: boolean;
   streak1Pressed: boolean;
   streak2Pressed: boolean;
@@ -72,6 +74,12 @@ export class InputManager {
   private joyY = 0;
   private skyTapStartTime = 0;
   private skyTapMoved = false;
+  private skyTapTarget: string | null = null;
+  private secondaryTarget: { pointer: number; id: string; x: number; y: number; started: number } | null = null;
+  private pickTarget: (x: number, y: number) => string | null = () => null;
+  private mouseTarget: { id: string; x: number; y: number } | null = null;
+  private mouseCannonHeld = false;
+  private mouseMissileHeld = false;
 
   // Touch action button holds / edge triggers
   private touchButtons = {
@@ -81,9 +89,11 @@ export class InputManager {
     roll: false
   };
   private queuedTapRoll = false;
-  private queuedMissile = false;
+  private missileStartedAt: number | null = null;
+  private queuedMissile: 'single' | 'salvo' | null = null;
   private queuedCamera = false;
   private queuedTarget = false;
+  private queuedTargetId: string | null = null;
   private queuedPause = false;
   private queuedStreak1 = false;
   private queuedStreak2 = false;
@@ -91,6 +101,9 @@ export class InputManager {
 
   // Gamepad previous buttons for edge detection
   private prevPadButtons: boolean[] = [];
+  private padIndex: number | null = null;
+  private padMissileHeld = false;
+  private padMissileBlocked = false;
 
   private canvas: HTMLCanvasElement | null = null;
 
@@ -106,6 +119,9 @@ export class InputManager {
     canvas.addEventListener('pointermove', this.onPointerMove);
     canvas.addEventListener('pointerup', this.onPointerUp);
     canvas.addEventListener('pointercancel', this.onPointerUp);
+    canvas.addEventListener('lostpointercapture', this.onPointerUp);
+    canvas.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('mouseup', this.onMouseUp);
   }
 
   detach(): void {
@@ -113,11 +129,14 @@ export class InputManager {
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.resetAll);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    window.removeEventListener('mouseup', this.onMouseUp);
     if (this.canvas) {
       this.canvas.removeEventListener('pointerdown', this.onPointerDown);
       this.canvas.removeEventListener('pointermove', this.onPointerMove);
       this.canvas.removeEventListener('pointerup', this.onPointerUp);
       this.canvas.removeEventListener('pointercancel', this.onPointerUp);
+      this.canvas.removeEventListener('lostpointercapture', this.onPointerUp);
+      this.canvas.removeEventListener('mousedown', this.onMouseDown);
     }
   }
 
@@ -133,16 +152,39 @@ export class InputManager {
     if (opts.mouseFlightEnabled !== undefined) this.mouseFlightEnabled = opts.mouseFlightEnabled;
   }
 
-  setTouchButton(name: 'cannon' | 'missile' | 'boost' | 'roll', down: boolean): void {
+  setTouchButton(name: 'cannon' | 'missile' | 'boost' | 'roll', down: boolean, cancelled = false): void {
     if (down && !this.touchButtons[name]) {
-      if (name === 'missile') this.queuedMissile = true;
       if (name === 'roll') this.queuedTapRoll = true;
     }
     this.touchButtons[name] = down;
+    if (name === 'missile') this.updateMissileHold(cancelled);
+  }
+
+  setTargetPicker(pick: (x: number, y: number) => string | null): void {
+    this.pickTarget = pick;
   }
 
   triggerTarget(): void {
     this.queuedTarget = true;
+  }
+
+  get missileHeld(): boolean {
+    return this.missileStartedAt !== null;
+  }
+
+  get salvoArmed(): boolean {
+    return this.missileStartedAt !== null && performance.now() - this.missileStartedAt >= TARGETING.salvoHoldSec * 1000;
+  }
+
+  private updateMissileHold(cancelled = false): void {
+    const held = this.touchButtons.missile || this.mouseMissileHeld || this.padMissileHeld ||
+      this.keys.has(this.bindings.missile) || (this.bindings.boost !== 'ShiftRight' && this.keys.has('ShiftRight'));
+    if (held && this.missileStartedAt === null) {
+      this.missileStartedAt = performance.now();
+    } else if (!held && this.missileStartedAt !== null) {
+      if (!cancelled) this.queuedMissile = this.salvoArmed ? 'salvo' : 'single';
+      this.missileStartedAt = null;
+    }
   }
 
   triggerCamera(): void {
@@ -167,11 +209,20 @@ export class InputManager {
     this.joyY = 0;
     this.mouseSteerX = 0;
     this.mouseSteerY = 0;
+    this.skyTapTarget = null;
+    this.secondaryTarget = null;
+    this.mouseTarget = null;
+    this.mouseCannonHeld = false;
+    this.mouseMissileHeld = false;
     this.touchButtons = { cannon: false, missile: false, boost: false, roll: false };
     this.queuedTapRoll = false;
-    this.queuedMissile = false;
+    this.missileStartedAt = null;
+    this.queuedMissile = null;
+    this.padMissileBlocked = true;
+    this.padMissileHeld = false;
     this.queuedCamera = false;
     this.queuedTarget = false;
+    this.queuedTargetId = null;
     this.queuedPause = false;
     this.queuedStreak1 = false;
     this.queuedStreak2 = false;
@@ -187,48 +238,96 @@ export class InputManager {
     if (document.getElementById('hud-layer') && (e.code === 'Space' || e.code === 'Tab' || e.code.startsWith('Arrow'))) {
       e.preventDefault();
     }
-    if (!e.repeat && !this.keys.has(e.code)) this.pressedKeys.add(e.code);
+    if (!this.keys.has(e.code)) {
+      if (e.repeat) return;
+      this.pressedKeys.add(e.code);
+    }
     this.keys.add(e.code);
+    this.updateMissileHold();
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
+    this.updateMissileHold();
+  };
+
+  private onMouseDown = (e: MouseEvent): void => {
+    if (!document.getElementById('hud-layer')) return;
+    if (e.button === 2) {
+      this.mouseMissileHeld = true;
+      this.updateMissileHold();
+    } else if (e.button === 0 && this.mouseFlightEnabled) {
+      const id = this.pickTarget(e.clientX, e.clientY);
+      if (id) this.mouseTarget = {id, x: e.clientX, y: e.clientY};
+      else this.mouseCannonHeld = true;
+    }
+  };
+
+  private onMouseUp = (e: MouseEvent): void => {
+    if (e.button === 2 && this.mouseMissileHeld) {
+      this.mouseMissileHeld = false;
+      this.updateMissileHold();
+    } else if (e.button === 0) {
+      this.mouseCannonHeld = false;
+      const target = this.mouseTarget;
+      this.mouseTarget = null;
+      if (target && e.target === this.canvas && Math.hypot(e.clientX - target.x, e.clientY - target.y) <= 10) {
+        this.queuedTargetId = target.id;
+      }
+    }
   };
 
   private onPointerDown = (e: PointerEvent): void => {
     if (!this.canvas) return;
     if (e.pointerType === 'mouse' && this.mouseFlightEnabled) {
-      // Optional mouse steering when hovering/clicking canvas
       this.updateMouseSteer(e);
-      if (e.button === 0) this.touchButtons.cannon = true;
-      if (e.button === 2) this.setTouchButton('missile', true);
+      return;
+    }
+    if (e.button !== 0) return;
+    if (e.pointerType !== 'mouse') e.preventDefault();
+    const target = this.pickTarget(e.clientX, e.clientY);
+    if (this.joyPointerId !== null) {
+      if (!target || this.secondaryTarget || e.pointerType === 'mouse') return;
+      this.secondaryTarget = {
+        pointer: e.pointerId, id: target, x: e.clientX, y: e.clientY, started: performance.now()
+      };
+      this.captureCanvasPointer(e.pointerId);
       return;
     }
 
     // Touch / Pen drag flight steering across main canvas
-    if (this.joyPointerId === null) {
-      this.joyPointerId = e.pointerId;
-      this.canvas.setAttribute('data-steering', '');
-      this.joyOriginX = e.clientX;
-      this.joyOriginY = e.clientY;
-      this.joyX = 0;
-      this.joyY = 0;
-      this.skyTapStartTime = performance.now();
-      this.skyTapMoved = false;
-      try {
-        this.canvas.setPointerCapture(e.pointerId);
-      } catch {
-        // Ignore if synthetic event
-      }
-    }
+    this.joyPointerId = e.pointerId;
+    this.canvas.setAttribute('data-steering', '');
+    this.joyOriginX = e.clientX;
+    this.joyOriginY = e.clientY;
+    this.joyX = 0;
+    this.joyY = 0;
+    this.skyTapStartTime = performance.now();
+    this.skyTapMoved = false;
+    this.skyTapTarget = target;
+    this.captureCanvasPointer(e.pointerId);
   };
+
+  private captureCanvasPointer(pointer: number): void {
+    try {
+      this.canvas?.setPointerCapture(pointer);
+    } catch {
+      // A synthetic pointer may have no active capture target.
+    }
+  }
 
   private onPointerMove = (e: PointerEvent): void => {
     if (e.pointerType === 'mouse' && this.mouseFlightEnabled) {
       this.updateMouseSteer(e);
       return;
     }
-    if (e.pointerId !== this.joyPointerId) return;
+    if (e.pointerId !== this.joyPointerId) {
+      const target = this.secondaryTarget;
+      if (target?.pointer === e.pointerId && Math.hypot(e.clientX - target.x, e.clientY - target.y) > 12) {
+        this.secondaryTarget = null;
+      }
+      return;
+    }
     const dx = e.clientX - this.joyOriginX;
     const dy = e.clientY - this.joyOriginY;
     if (Math.hypot(dx, dy) > 12) this.skyTapMoved = true;
@@ -238,18 +337,23 @@ export class InputManager {
   };
 
   private onPointerUp = (e: PointerEvent): void => {
-    if (e.pointerType === 'mouse' && this.mouseFlightEnabled) {
-      if (e.button === 0) this.touchButtons.cannon = false;
-      if (e.button === 2) this.touchButtons.missile = false;
-      return;
+    const target = this.secondaryTarget;
+    if (target?.pointer === e.pointerId) {
+      this.secondaryTarget = null;
+      if (e.type === 'pointerup' && performance.now() - target.started < 300 &&
+          Math.hypot(e.clientX - target.x, e.clientY - target.y) <= 12) {
+        this.queuedTargetId = target.id;
+      }
     }
     if (e.pointerId === this.joyPointerId) {
       const elapsed = performance.now() - this.skyTapStartTime;
-      // Quick tap in upper sky region performs Snap Roll (matching mobile UX)
-      if (e.type === 'pointerup' && !this.skyTapMoved && elapsed < 220 && e.clientY < window.innerHeight * 0.45) {
-        this.queuedTapRoll = true;
+      const moved = this.skyTapMoved || Math.hypot(e.clientX - this.joyOriginX, e.clientY - this.joyOriginY) > 12;
+      if (e.type === 'pointerup' && !moved && elapsed < 300) {
+        if (this.skyTapTarget) this.queuedTargetId = this.skyTapTarget;
+        else if (elapsed < 220 && e.clientY < window.innerHeight * 0.45) this.queuedTapRoll = true;
       }
       this.joyPointerId = null;
+      this.skyTapTarget = null;
       this.canvas?.removeAttribute('data-steering');
       this.joyX = 0;
       this.joyY = 0;
@@ -286,6 +390,7 @@ export class InputManager {
     let padY = 0;
     let padCannon = false;
     let padMissile = false;
+    let currentPadIndex: number | null = null;
     let padBoost = false;
     let padRoll = false;
     let padCam = false;
@@ -295,16 +400,17 @@ export class InputManager {
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     for (const pad of pads) {
       if (!pad || !pad.connected) continue;
+      currentPadIndex = pad.index;
       const ax0 = pad.axes[0] ?? 0;
       const ax1 = pad.axes[1] ?? 0;
       if (Math.abs(ax0) > 0.16) padX = clamp(ax0 * this.sensitivity, -1, 1);
       if (Math.abs(ax1) > 0.16) padY = clamp(-ax1 * this.sensitivity, -1, 1);
 
       const btn = (i: number) => Boolean(pad.buttons[i]?.pressed);
-      const justBtn = (i: number) => btn(i) && !this.prevPadButtons[i];
+      const justBtn = (i: number) => btn(i) && (this.padIndex !== pad.index || !this.prevPadButtons[i]);
 
       padCannon = btn(7) || btn(0); // RT or A
-      padMissile = justBtn(5) || justBtn(2); // RB or X
+      padMissile = btn(5) || btn(2); // RB or X
       padBoost = btn(6) || btn(1); // LT or B
       padRoll = justBtn(4); // LB
       padCam = justBtn(3); // Y
@@ -314,17 +420,18 @@ export class InputManager {
       this.prevPadButtons = pad.buttons.map((p) => p.pressed);
       break;
     }
+    if (!padMissile) this.padMissileBlocked = false;
+    const padDisconnected = this.padIndex !== null && this.padIndex !== currentPadIndex;
+    this.padIndex = currentPadIndex;
+    this.padMissileHeld = padMissile && !this.padMissileBlocked;
+    this.updateMissileHold(padDisconnected);
 
     const rawX = clamp(keyX + this.joyX + padX + (this.mouseFlightEnabled ? this.mouseSteerX : 0), -1, 1);
     const rawY = clamp(keyY + this.joyY + padY + (this.mouseFlightEnabled ? this.mouseSteerY : 0), -1, 1);
     const steerY = this.invertY ? -rawY : rawY;
 
-    const fireCannon = this.keys.has(b.cannon) || this.touchButtons.cannon || padCannon;
-    const fireMissile =
-      this.isPressedNow(b.missile) ||
-      this.isPressedNow('ShiftRight') ||
-      this.queuedMissile ||
-      padMissile;
+    const fireCannon = this.keys.has(b.cannon) || this.touchButtons.cannon || this.mouseCannonHeld || padCannon;
+    const missileRelease = this.missileHeld ? null : this.queuedMissile;
 
     const boost =
       this.keys.has(b.boost) || this.keys.has('KeyB') || this.touchButtons.boost || padBoost;
@@ -337,6 +444,7 @@ export class InputManager {
 
     const toggleCameraPressed = this.isPressedNow(b.camera) || this.queuedCamera || padCam;
     const cycleTargetPressed = this.isPressedNow(b.target) || this.queuedTarget || padTarget;
+    const selectTargetId = this.queuedTargetId;
     const pausePressed = this.isPressedNow('Escape') || this.queuedPause || padPause;
     const streak1Pressed = this.isPressedNow(b.streak1) || this.queuedStreak1;
     const streak2Pressed = this.isPressedNow(b.streak2) || this.queuedStreak2;
@@ -345,9 +453,10 @@ export class InputManager {
 
     this.pressedKeys.clear();
     this.queuedTapRoll = false;
-    this.queuedMissile = false;
+    this.queuedMissile = null;
     this.queuedCamera = false;
     this.queuedTarget = false;
+    this.queuedTargetId = null;
     this.queuedPause = false;
     this.queuedStreak1 = false;
     this.queuedStreak2 = false;
@@ -360,11 +469,14 @@ export class InputManager {
         boost,
         snapRoll,
         fireCannon,
-        fireMissile,
+        fireMissile: missileRelease !== null,
+        fireMultiMissile: missileRelease === 'salvo',
+        missileHeld: this.missileHeld,
         eject
       },
       toggleCameraPressed,
       cycleTargetPressed,
+      selectTargetId,
       pausePressed,
       streak1Pressed,
       streak2Pressed,

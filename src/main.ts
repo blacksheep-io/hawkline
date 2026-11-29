@@ -64,9 +64,41 @@ async function boot(): Promise<void> {
 
   window.__HAWKLINE_DEBUG__ = () => engine.getDebugSnapshot();
 
-  await engine.initializeAssets((pct, label) => {
-    ui.updateLoading(pct, label);
+  let ready = false;
+  const recovery = document.createElement('aside');
+  recovery.id = 'graphics-recovery';
+  recovery.className = 'hl-modal-wrap';
+  recovery.style.zIndex = '100';
+  recovery.setAttribute('role', 'alert');
+  recovery.innerHTML = '<div class="hl-panel hl-modal"><h2>RESTORING DISPLAY</h2><p>Waiting for the graphics device.</p><button class="hl-btn" type="button">Reload flight deck</button></div>';
+  recovery.querySelector('button')!.onclick = () => location.reload();
+  glCanvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault();
+    engine.stopLoop();
+    input.resetAll();
+    audio.setVolumes(0, 0, 0, true);
+    document.body.append(recovery);
+    if (ready) engine.renderer.dispose();
   });
+  glCanvas.addEventListener('webglcontextrestored', () => {
+    if (!ready) { location.reload(); return; }
+    try {
+      engine.restoreGraphics(new RetroRenderer(glCanvas));
+      recovery.remove();
+      engine.startLoop();
+    } catch {
+      recovery.querySelector('p')!.textContent = 'The graphics device could not resume. Reload the flight deck to fly again.';
+    }
+  });
+
+  try {
+    await engine.initializeAssets((pct, label) => ui.updateLoading(pct, label));
+  } catch (err) {
+    if (renderer.gl.isContextLost()) return;
+    throw err;
+  }
+  if (renderer.gl.isContextLost()) return;
+  ready = true;
 
   ui.showMainMenu();
   engine.startLoop();

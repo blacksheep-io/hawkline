@@ -2,6 +2,7 @@ import { AIRCRAFT_SPECS, LIVERIES } from '../aircraft/aircraftConfig';
 import type { AiDifficulty } from '../ai/aiPilot';
 import type { CameraMode } from '../camera/cameraController';
 import { STREAK_CATALOG, type StreakId } from '../combat/combatSystem';
+import { TARGETING } from '../combat/targetingConfig';
 import type { GameEngine, GameModeId, HudSnapshot, MatchSummary } from '../core/gameEngine';
 import { DEFAULT_KEY_BINDINGS, type KeyBindings } from '../input/inputManager';
 import { isMultiplayerConfigured } from '../networking/multiplayerClient';
@@ -10,9 +11,12 @@ import { getPilotRank, PILOT_RANKS, xpNeededForLevel } from '../persistence/save
 import type { AssistMode } from '../physics/flightPhysics';
 import type { QualityPreset, WeatherPreset } from '../renderer';
 import { MENU_ICONS, PIXEL_ICONS, pixelLogoSvg, squadronMark } from './pixelIcons';
+import { BREAKWATER_CONTACTS, BREAKWATER_NAME, BREAKWATER_TIME } from '../modes/breakwater';
+import { createSortieChart } from './sortieChart';
 
 const htmlEntities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const escapeText = (value: string) => value.replace(/[&<>"']/g, char => htmlEntities[char]);
+const clockTime = (seconds: number) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
 const keyLabel = (code: string) => escapeText(code.replace(/^(Key|Digit)/, '').replace(/^(Shift|Control|Alt)(Left|Right)$/, '$1').toUpperCase());
 
 const LOADING_TIPS = [
@@ -52,8 +56,14 @@ export class GameUi {
   // Persistent HUD DOM references for fast zero-rebuild updates
   private hudBuilt = false;
   private lastHudUpdate = -Infinity;
+  private lastDiagnosticUpdate = -Infinity;
   private hudEl!: HTMLElement;
   private hudScoreEl!: HTMLElement;
+  private hudBrief!: HTMLElement | null;
+  private sortieChart?: HTMLCanvasElement;
+  private hudObjective!: HTMLElement | null;
+  private lastFeedHtml = '';
+  private lastBossStatus = '';
   private hudBannerEl!: HTMLElement;
   private hudTakeoffWrap!: HTMLElement;
   private hudTakeoffBlocks: HTMLElement[] = [];
@@ -67,6 +77,13 @@ export class GameUi {
   private hudHpEl!: HTMLElement;
   private hudAmmoEl!: HTMLElement;
   private hudMslEl!: HTMLElement;
+  private hudMissileButton!: HTMLButtonElement;
+  private hudRadarPanel!: HTMLElement;
+  private hudLockCount!: HTMLElement;
+  private hudLockEvent!: HTMLElement;
+  private hudMissileStatus!: HTMLElement;
+  private readonly hudCompletedTracks = new Set<string>();
+  private hudLockEventUntil = 0;
   private hudBoostSegs: HTMLElement[] = [];
   private hudMobSpd!: HTMLElement;
   private hudMobAlt!: HTMLElement;
@@ -140,8 +157,8 @@ export class GameUi {
         <div class="deck-main">
           <div class="deck-title"><h1>${pixelLogoSvg()}</h1><div class="deck-subtitle"><i></i>AIR DOMINANCE<i></i></div></div>
           <nav class="deck-actions" aria-label="Flight deck">
-            <button id="btn-play" class="deck-action launch-action">${MENU_ICONS.sortie}<span>MULTIPLAYER</span>${MENU_ICONS.arrow}</button>
-            <button id="btn-practice" class="deck-action">${MENU_ICONS.practice}<span>PRACTICE</span>${MENU_ICONS.arrow}</button>
+            <button id="btn-practice" class="deck-action launch-action">${MENU_ICONS.sortie}<span class="sortie-action"><small>SOLO PRACTICE</small>${BREAKWATER_NAME}</span>${MENU_ICONS.arrow}</button>
+            <button id="btn-play" class="deck-action">${MENU_ICONS.practice}<span>MULTIPLAYER</span>${MENU_ICONS.arrow}</button>
             <button id="btn-hangar" class="deck-action">${MENU_ICONS.hangar}<span>HANGAR</span>${MENU_ICONS.arrow}</button>
             <button id="btn-settings" class="deck-action">${MENU_ICONS.settings}<span>SETTINGS</span>${MENU_ICONS.arrow}</button>
           </nav>
@@ -192,8 +209,8 @@ export class GameUi {
 
   private launchMode(mode: GameModeId, roomCode = ''): void {
     this.activeModal = 'none';
-    this.buildHudDom();
     this.engine.startMatch(mode, roomCode);
+    this.buildHudDom();
   }
 
   private renderLobbyModal(): void {
@@ -229,10 +246,10 @@ export class GameUi {
       },
       {
         id: 'practice',
-        title: 'PRACTICE SKIRMISH',
-        badge: '1v4 COMBAT SANDBOX',
+        title: BREAKWATER_NAME,
+        badge: 'SOLO PRACTICE',
         desc: 'Low-pressure gunnery & lock training',
-        brief: 'Sharpen your cannon lead, missile locks, and timed snap-roll evasion against 4 practice targets.'
+        brief: 'Launch from the carrier and intercept two training contacts in the north channel. The flight clock starts at wheels-up.'
       },
       {
         id: 'freeflight',
@@ -454,7 +471,7 @@ export class GameUi {
           </div>
             ${
               owned
-                ? `<button class="hl-btn hl-btn-primary" id="btn-hangar-fly">DEPLOY ${spec.name}</button>`
+                ? `<button class="hl-btn hl-btn-primary" id="btn-hangar-fly">FLY ${BREAKWATER_NAME}</button>`
                 : `<button class="hl-btn hl-btn-primary" id="btn-buy-jet">UNLOCK ${spec.name} ($${spec.unlockCost} · REQ LVL ${spec.unlockLevel})</button>`
             }
         </div>
@@ -473,7 +490,7 @@ export class GameUi {
       this.engine.startMenuAttract();
       this.showMainMenu();
     });
-    this.bind('btn-hangar-fly', () => this.openModal('lobby'));
+    this.bind('btn-hangar-fly', () => this.launchMode('practice'));
 
     this.root.querySelectorAll<HTMLElement>('[data-jet]').forEach((el) => {
       el.onclick = () => {
@@ -589,8 +606,8 @@ export class GameUi {
     } else {
       bodyHtml = `<div id="lb-content" style="font-size:12px;color:#9cb2c4">${
         isSupabaseConfigured()
-          ? 'Loading global leaderboard...'
-          : 'Global leaderboards require Supabase configuration (.env VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY). Local progression works offline.'
+          ? 'Reading published squadron standings…'
+          : 'This edition saves pilot progress on this device. Global standings are offline.'
       }</div>`;
     }
 
@@ -640,7 +657,7 @@ export class GameUi {
         const box = document.getElementById('lb-content');
         if (!box) return;
         if (!res.ok || res.entries.length === 0) {
-          box.textContent = 'No cloud leaderboard entries yet or Supabase unavailable.';
+          box.textContent = res.ok ? 'No verified standings have been published yet.' : 'Standings unavailable. Your pilot record is saved on this device.';
           return;
         }
         box.innerHTML = `<table class="hl-table">
@@ -730,6 +747,10 @@ export class GameUi {
             </div>
           </div>
 
+          <div class="hl-row" aria-label="Frame rate target">
+            <span>FRAME RATE</span>
+            ${([30, 60] as const).map(fps => `<button class="hl-btn hud-btn-sm ${s.targetFps === fps ? 'hl-btn-active' : ''}" aria-pressed="${s.targetFps === fps}" data-fps="${fps}">${fps} FPS</button>`).join('')}
+          </div>
           ${volRow('MASTER', 'masterVol', s.masterVol)}
           ${volRow('MUSIC', 'musicVol', s.musicVol)}
           ${volRow('EFFECTS', 'sfxVol', s.sfxVol)}
@@ -788,6 +809,13 @@ export class GameUi {
         this.renderSettingsModal();
       };
     });
+    this.root.querySelectorAll<HTMLElement>('[data-fps]').forEach((el) => {
+      el.onclick = () => {
+        s.targetFps = el.dataset.fps === '30' ? 30 : 60;
+        this.commitSettings();
+        this.renderSettingsModal();
+      };
+    });
     this.root.querySelectorAll<HTMLElement>('[data-qual]').forEach((el) => {
       el.onclick = () => {
         this.playClick();
@@ -821,7 +849,7 @@ export class GameUi {
       { k: 'left', label: 'TURN LEFT' },
       { k: 'right', label: 'TURN RIGHT' },
       { k: 'cannon', label: 'FIRE CANNON' },
-      { k: 'missile', label: 'FIRE MISSILE' },
+      { k: 'missile', label: 'MISSILE / SALVO' },
       { k: 'boost', label: 'AFTERBURNER / TAKE OFF' },
       { k: 'roll', label: 'SNAP ROLL / EVADE' },
       { k: 'camera', label: 'SWITCH CAMERA' },
@@ -904,11 +932,11 @@ export class GameUi {
             <tr><td>STEER / PITCH</td><td>${b.up}/${b.down}/${b.left}/${b.right} or Arrow Keys</td></tr>
             <tr><td>AFTERBURNER / TAKE OFF</td><td>${b.boost} or B (Hold on carrier deck)</td></tr>
             <tr><td>CANNON (300 RDS)</td><td>${b.cannon} (Depleted = 5s reload)</td></tr>
-            <tr><td>LOCK & MISSILE</td><td>Keep enemy ahead until red LOCK, press ${b.missile}</td></tr>
+            <tr><td>RADAR / MISSILES</td><td>Keep targets ahead until green LOCK. Tap ${keyLabel(b.missile)} or right mouse for one missile. Hold and release for a salvo.</td></tr>
             <tr><td>TIMED MISSILE DODGE</td><td>Press ${b.roll} or E as yellow & red rings meet</td></tr>
             <tr><td>COUNTER SALVO</td><td>Fire Missile right after dodge = FREE 3x salvo!</td></tr>
             <tr><td>BACKFLIP / FRONTFLIP</td><td>Hold full climb, or hold full dive above 125m</td></tr>
-            <tr><td>CAMERA / TARGET / EJECT</td><td>${b.camera} (View) · ${b.target} (Cycle) · ${b.eject} (Eject)</td></tr>
+            <tr><td>CAMERA / TARGET / EJECT</td><td>${b.camera} (View) · ${b.target} (Cycle) · Click a marker to prioritize · ${b.eject} (Eject)</td></tr>
             <tr><td>KILL STREAKS</td><td>${b.streak1} / ${b.streak2} when slot says READY</td></tr>
           </tbody>
         </table>
@@ -918,7 +946,7 @@ export class GameUi {
         <table class="hl-table">
           <tbody>
             <tr><td>FLIGHT STEERING</td><td>Left Stick</td></tr>
-            <tr><td>CANNON / MISSILE</td><td>Right Trigger / A (Gun) · RB / X (Missile)</td></tr>
+            <tr><td>CANNON / MISSILE</td><td>Right Trigger / A (Gun) · Tap RB / X for one missile or hold and release for a salvo</td></tr>
             <tr><td>BOOST / SNAP ROLL</td><td>Left Trigger / B (Boost) · LB (Snap Roll)</td></tr>
             <tr><td>CAMERA / TARGET / PAUSE</td><td>Y (Camera) · D-Pad Up (Target) · Start (Pause)</td></tr>
           </tbody>
@@ -929,9 +957,9 @@ export class GameUi {
         <table class="hl-table">
           <tbody>
             <tr><td>STEER & CLIMB</td><td>Drag left/right/up/down anywhere on sky/ocean</td></tr>
-            <tr><td>MULTI-TOUCH COMBAT</td><td>Steer with left thumb while holding Gun, Boost, or Missile with right thumb</td></tr>
+            <tr><td>MULTI-TOUCH COMBAT</td><td>Keep steering while holding Gun or Boost. Tap Missile for one shot. Hold to track several targets, then release for a salvo.</td></tr>
             <tr><td>SNAP ROLL / EVADE</td><td>Tap Roll button or tap upper sky when missile rings meet</td></tr>
-            <tr><td>VIEW / TARGET</td><td>Tap the eye to change view. Tap the crosshair to cycle targets.</td></tr>
+            <tr><td>VIEW / TARGET</td><td>Tap the eye to change view, the crosshair to cycle, or a target marker to prioritize its contact.</td></tr>
             <tr><td>STREAKS</td><td>Tap an ability on the left edge when it lights up.</td></tr>
           </tbody>
         </table>
@@ -1013,31 +1041,43 @@ export class GameUi {
     const r = this.lastResult;
     if (!r) return;
     const p = this.engine.saveStore.profile;
-
+    const mission = r.sortie;
+    const rewardNotes = [
+      r.firstWinBonus && 'First win today · double XP and $250',
+      r.dailyCompletedNow && 'Daily mission complete',
+      r.leveledUpTo && `Promoted to level ${r.leveledUpTo} · ${getPilotRank(r.leveledUpTo).title}`,
+      ...r.newAchievements.map(name => `Achievement · ${escapeText(name)}`),
+      ...r.eligibleAirframes.map(name => `${name} now available in Hangar`)
+    ].filter(Boolean);
+    const outcome = mission ? r.won ? 'CHANNEL CLEAR' : mission.status === 'expired' ? 'TIME EXPIRED' : 'AIRCRAFT LOST'
+      : r.won ? 'MISSION COMPLETE' : 'SORTIE ENDED';
     this.root.innerHTML = `
-      <div class="hl-modal-wrap">
-        <div class="hl-panel hl-modal" style="max-width:480px">
-          <div style="text-align:center">
-            <div style="font-size:28px;color:${r.won ? '#3ddc84' : '#ff493b'}">${r.won ? 'MISSION VICTORY' : 'SORTIE DEFEAT'}</div>
-            <div style="font-size:12px;color:#9cb2c4">${r.modeLabel}</div>
+      <div class="hl-modal-wrap report-wrap">
+        <section class="hl-panel flight-report" aria-label="Mission debrief">
+          <header><span>${squadronMark} FLIGHT DEBRIEF</span><span>${escapeText(p.callsign)} · LVL ${p.level}</span></header>
+          <div class="report-heading">
+            <span class="report-status ${r.won ? 'won' : ''}">${outcome}</span>
+            <h2>${escapeText(r.modeLabel)}</h2>
           </div>
-
-          <div class="hl-panel" style="padding:12px;font-size:13px;line-height:1.7">
-            ${r.modeId === 'dogfight' || r.modeId === 'practice' ? `<div>SQUADRON SCORE: <b>BLU ${r.score[0]} — ${r.score[1]} RED</b></div>` : ''}
-            <div>ELIMINATIONS: <b>${r.kills}</b> · LOSSES: <b>${r.deaths}</b> · MISSILE DODGES: <b>${r.dodges}</b></div>
-            <div>REWARD: <b style="color:#38d9ff">+${r.xpEarned} XP</b> · <b style="color:#ffd23f">+$${r.creditsEarned}</b></div>
-            ${r.firstWinBonus ? `<div style="color:#ffb703">FIRST WIN TODAY BONUS: x2 XP + $250!</div>` : ''}
-            ${r.dailyCompletedNow ? `<div style="color:#3ddc84">DAILY MISSION COMPLETE!</div>` : ''}
-            ${r.leveledUpTo ? `<div style="color:#38d9ff">PROMOTED TO LEVEL ${r.leveledUpTo} (${getPilotRank(r.leveledUpTo).title})!</div>` : ''}
-            ${r.newAchievements.length > 0 ? `<div style="color:#ffd23f">ACHIEVEMENT: ${r.newAchievements.join(', ')}</div>` : ''}
-            <div style="font-size:11px;color:#9cb2c4">PILOT: LVL ${p.level} · $${p.credits} CREDITS</div>
-          </div>
-
-          <div class="hl-row">
-            <button class="hl-btn hl-btn-primary" id="btn-res-again">FLY AGAIN</button>
-            <button class="hl-btn" id="btn-res-menu">MAIN MENU</button>
-          </div>
-        </div>
+          ${mission ? `<div class="contact-log">
+            <header><b>INTERCEPT LOG</b><span>${clockTime(mission.elapsed)} FLIGHT TIME</span></header>
+            ${BREAKWATER_CONTACTS.map((c, i) => {
+              const hit = mission.reports[i];
+              return `<div class="contact-line"><b>${c.callsign}<small>${c.station}</small></b>
+                <span>${hit ? hit.weapon === 'GUN' ? 'CANNON' : 'MISSILE' : 'UNCONFIRMED'}</span>
+                <time>${hit ? clockTime(hit.elapsed) : '—'}</time></div>`;
+            }).join('')}
+          </div>` : ''}
+          ${r.modeId === 'dogfight' ? `<div class="report-team">BLUE ${r.score[0]} &nbsp; / &nbsp; RED ${r.score[1]}</div>` : ''}
+          <dl class="report-stats">
+            <div><dt>ELIMINATIONS</dt><dd>${r.kills}</dd></div><div><dt>LOSSES</dt><dd>${r.deaths}</dd></div>
+            <div><dt>EVASIONS</dt><dd>${r.dodges}</dd></div>
+          </dl>
+          <div class="report-rewards"><strong>+${r.xpEarned} XP</strong><strong>+$${r.creditsEarned}</strong></div>
+          ${rewardNotes.length ? `<ul class="report-notes">${rewardNotes.map(line => `<li>${line}</li>`).join('')}</ul>` : ''}
+          <footer><button class="hl-btn hl-btn-primary" id="btn-res-again">FLY AGAIN</button>
+            <button class="hl-btn" id="btn-res-menu">FLIGHT DECK</button></footer>
+        </section>
       </div>
     `;
 
@@ -1058,6 +1098,15 @@ export class GameUi {
     this.root.innerHTML = `
       <div id="hud-layer">
         <div id="hud-score" class="hl-panel hud-score-pill"></div>
+        ${this.engine.modeId === 'practice' ? `<aside class="sortie-brief hl-panel" id="sortie-brief" hidden>
+          <header>${MENU_ICONS.manual} <b>SORTIE BRIEF</b><span>${clockTime(BREAKWATER_TIME)} WINDOW</span></header>
+          <h2>${BREAKWATER_NAME}</h2>
+          <div class="brief-route"><div id="sortie-chart"></div>
+            <ol>${BREAKWATER_CONTACTS.map((c, i) => `<li><small>0${i+1} / ${c.station.toUpperCase()}</small><b>${c.role} · ${c.callsign}</b></li>`).join('')}</ol>
+          </div>
+          <footer><span>INTERCEPT BOTH CONTACTS</span>
+            <b class="takeoff-key">HOLD ${keyLabel(binds.boost)}</b><b class="takeoff-touch">HOLD BOOST</b></footer>
+        </aside><div class="sortie-objective hl-panel" id="sortie-objective" hidden></div>` : ''}
         <div class="hud-top-right">
           <button class="hl-btn hud-btn-sm" id="hud-btn-cam" aria-label="Change camera">CAM</button>
           <button class="hl-btn hud-btn-sm" id="hud-btn-intel">INTEL</button>
@@ -1080,6 +1129,10 @@ export class GameUi {
         <div id="hud-warn" class="hud-warning-line"></div>
         <div id="hud-kf" class="hud-killfeed"></div>
         <div id="hud-perf" class="hl-panel hud-perf-panel" hidden></div>
+        <div id="hud-radar-state" class="hl-panel hud-radar-state" hidden>
+          <div class="hud-radar-row"><span>LOCKS <b id="hud-lock-count">0/${TARGETING.maxLocks}</b></span><b id="hud-lock-event" aria-live="polite"></b></div>
+          <b id="hud-missile-status" class="hud-missile-status">MSL READY</b>
+        </div>
 
         <!-- Desktop HUD Bottom Left -->
         <div class="hl-panel hud-desktop-left">
@@ -1101,7 +1154,7 @@ export class GameUi {
         <!-- Desktop Bottom Right Hints -->
         <div class="hud-desktop-right">
           <div class="hl-panel" style="padding:6px 10px;font-size:10px;line-height:1.5;text-align:right">
-            <div>${keyLabel(binds.cannon)} GUN · ${keyLabel(binds.missile)} MISSILE · ${keyLabel(binds.roll)} ROLL</div>
+            <div>${keyLabel(binds.cannon)} GUN · ${keyLabel(binds.missile)} TAP MISSILE / HOLD SALVO</div>
             <div>${keyLabel(binds.camera)} CAMERA · ${keyLabel(binds.target)} TARGET · ${keyLabel(binds.eject)} EJECT</div>
           </div>
         </div>
@@ -1127,7 +1180,7 @@ export class GameUi {
 
         <!-- Mobile 4-Button Multitouch Combat Cluster -->
         <div class="hud-mobile-cluster">
-          <button class="hud-circle-btn" id="m-btn-msl" aria-label="Launch missile">${PIXEL_ICONS.missile}<span class="hud-seg-row" id="m-msl-segs">${'<i></i>'.repeat(spec.maxMissiles)}</span></button>
+          <button class="hud-circle-btn" id="m-btn-msl" aria-label="Tap for one missile. Hold then release for a salvo." aria-describedby="hud-missile-status">${PIXEL_ICONS.missile}<span class="hud-seg-row" id="m-msl-segs">${'<i></i>'.repeat(spec.maxMissiles)}</span></button>
           <button class="hud-circle-btn" id="m-btn-boost" aria-label="Hold boost">${PIXEL_ICONS.boost}</button>
           <button class="hud-circle-btn" id="m-btn-gun" aria-label="Fire cannon">${PIXEL_ICONS.cannon}<span class="cnt" id="m-ammo">300</span></button>
           <button class="hud-circle-btn" id="m-btn-roll" aria-label="Snap roll">${PIXEL_ICONS.roll}</button>
@@ -1147,6 +1200,12 @@ export class GameUi {
 
     this.hudEl = document.getElementById('hud-layer')!;
     this.hudScoreEl = document.getElementById('hud-score')!;
+    this.hudBrief = document.getElementById('sortie-brief');
+    this.hudObjective = document.getElementById('sortie-objective');
+    if (this.hudBrief) document.getElementById('sortie-chart')!.append(this.sortieChart ??= createSortieChart());
+    this.lastFeedHtml = '';
+    this.lastBossStatus = '';
+    this.lastDiagnosticUpdate = -Infinity;
     this.hudBannerEl = document.getElementById('hud-banner')!;
     this.hudTakeoffWrap = document.getElementById('hud-takeoff')!;
     this.hudTakeoffBlocks = Array.from(this.hudTakeoffWrap.querySelectorAll('i'));
@@ -1161,6 +1220,13 @@ export class GameUi {
     this.hudHpEl = document.getElementById('d-hp')!;
     this.hudAmmoEl = document.getElementById('d-ammo')!;
     this.hudMslEl = document.getElementById('d-msl')!;
+    this.hudRadarPanel = document.getElementById('hud-radar-state')!;
+    this.hudLockCount = document.getElementById('hud-lock-count')!;
+    this.hudLockEvent = document.getElementById('hud-lock-event')!;
+    this.hudMissileStatus = document.getElementById('hud-missile-status')!;
+    this.hudMissileButton = document.getElementById('m-btn-msl') as HTMLButtonElement;
+    this.hudCompletedTracks.clear();
+    this.hudLockEventUntil = 0;
     this.hudBoostSegs = Array.from(document.querySelectorAll('#d-boost i'));
 
     this.hudMobSpd = document.getElementById('m-spd')!;
@@ -1206,7 +1272,7 @@ export class GameUi {
       const up = (e: PointerEvent) => {
         if (e.pointerId !== pointer) return;
         pointer = null;
-        this.engine.input.setTouchButton(btn, false);
+        this.engine.input.setTouchButton(btn, false, e.type !== 'pointerup');
         el.classList.remove('held');
       };
       el.addEventListener('pointerup', up);
@@ -1244,7 +1310,16 @@ export class GameUi {
     const tSec = Math.max(0, Math.floor(snap.timeRemaining));
     const timerStr = `${Math.floor(tSec / 60)}:${String(tSec % 60).padStart(2, '0')}`;
 
-    if (snap.modeId === 'dogfight' || snap.modeId === 'practice') {
+    if (snap.sortie && this.hudBrief && this.hudObjective) {
+      const sortie = snap.sortie;
+      this.hudScoreEl.textContent = `${sortie.reports.length}/2  ·  ${timerStr}`;
+      this.hudBrief.hidden = !snap.showTakeoff || snap.takeoffCharge > .04;
+      this.hudObjective.hidden = sortie.status !== 'intercept' || p.phase === 'ejected' || p.phase === 'destroyed';
+      const contact = sortie.contact;
+      if (contact && !this.hudObjective.hidden) {
+        this.hudObjective.textContent = `INTERCEPT ${contact.callsign} / ${contact.station.toUpperCase()}`;
+      }
+    } else if (snap.modeId === 'dogfight') {
       this.hudScoreEl.textContent = `BLU ${snap.score[0]}   ${timerStr}   ${snap.score[1]} RED`;
     } else if (snap.modeId === 'survival') {
       this.hudScoreEl.textContent = `WAVE ${snap.wave}/5 · KILLS ${p.kills} · LIVES ${3 - p.deaths}`;
@@ -1254,7 +1329,7 @@ export class GameUi {
       this.hudScoreEl.textContent = snap.modeLabel;
     }
 
-    this.hudTakeoffWrap.hidden = !snap.showTakeoff;
+    this.hudTakeoffWrap.hidden = !snap.showTakeoff || Boolean(this.hudBrief && !this.hudBrief.hidden);
     if (snap.showTakeoff) {
       const lit = Math.floor(snap.takeoffCharge * 3.01);
       this.hudTakeoffBlocks.forEach((b, idx) => b.classList.toggle('lit', idx < lit));
@@ -1274,8 +1349,12 @@ export class GameUi {
       this.hudBossEl.hidden = false;
       const aliveT = snap.raidBoss.turrets.filter((t) => t.alive).length;
       const pct = Math.round((snap.raidBoss.coreHp / snap.raidBoss.coreMaxHp) * 100);
-      this.hudBossEl.innerHTML = `<div style="display:flex;justify-content:space-between"><span>AEGIS CITADEL · PHASE ${snap.raidBoss.phase}</span><span>TURRETS ${aliveT}/4 · CORE ${pct}%</span></div>
-        <div class="hl-bar-track" style="margin-top:4px"><div class="hl-bar-fill" style="width:${pct}%;background:${snap.raidBoss.phase === 2 ? '#38d9ff' : '#ff7a1f'}"></div></div>`;
+      const status = `${snap.raidBoss.phase}/${aliveT}/${pct}`;
+      if (this.lastBossStatus !== status) {
+        this.lastBossStatus = status;
+        this.hudBossEl.innerHTML = `<div style="display:flex;justify-content:space-between"><span>AEGIS CITADEL · PHASE ${snap.raidBoss.phase}</span><span>TURRETS ${aliveT}/4 · CORE ${pct}%</span></div>
+          <div class="hl-bar-track" style="margin-top:4px"><div class="hl-bar-fill" style="width:${pct}%;background:${snap.raidBoss.phase === 2 ? '#38d9ff' : '#ff7a1f'}"></div></div>`;
+      }
     } else {
       this.hudBossEl.hidden = true;
     }
@@ -1291,6 +1370,7 @@ export class GameUi {
     this.hudAmmoEl.textContent = ammoDisp;
     this.hudMslEl.textContent = String(p.missiles);
     this.hudHpEl.textContent = `${Math.round(hpFrac * 100)}%`;
+    this.updateRadarStatus(snap, now);
 
     this.hudMobSpd.textContent = spdDisp;
     this.hudMobAlt.textContent = altDisp;
@@ -1331,19 +1411,89 @@ export class GameUi {
     });
 
     // Kill feed
-    this.hudKillFeedEl.innerHTML = snap.killFeed
+    const feedHtml = snap.killFeed
       .map(
         (k) => `<div class="hud-killfeed-item"><span style="color:${k.killerTeam === 0 ? '#5aa9ff' : '#ff493b'}">${escapeText(k.killer)}</span> [${escapeText(k.weapon)}] <span style="color:${k.victimTeam === 0 ? '#5aa9ff' : '#ff493b'}">${escapeText(k.victim)}</span></div>`
       )
       .join('');
+    if (feedHtml !== this.lastFeedHtml) {
+      this.hudKillFeedEl.innerHTML = feedHtml;
+      this.lastFeedHtml = feedHtml;
+    }
 
     // Performance telemetry overlay
     if (snap.showPerf) {
-      const st = this.engine.renderer.stats;
       this.hudPerfEl.hidden = false;
-      this.hudPerfEl.innerHTML = `FPS ${st.fps} · CPU ${st.cpuFrameMs}ms${st.gpuFrameMs !== null ? ` · GPU ${st.gpuFrameMs}ms` : ''}<br>FBO ${st.lowResW}×${st.lowResH} · DC ${st.drawCalls} · TRIS ${st.triangles} · CULLED ${st.culledMeshes}`;
+      if (now - this.lastDiagnosticUpdate >= 500) {
+        const st = this.engine.renderer.stats;
+        this.hudPerfEl.textContent = `FPS ${st.fps} · CPU ${st.cpuFrameMs}ms${st.gpuFrameMs !== null ? ` · GPU ${st.gpuFrameMs}ms` : ''}\nFBO ${st.lowResW}×${st.lowResH} · DC ${st.drawCalls} · TRIS ${st.triangles} · CULLED ${st.culledMeshes}`;
+        this.lastDiagnosticUpdate = now;
+      }
     } else {
       this.hudPerfEl.hidden = true;
     }
+  }
+
+  private updateRadarStatus({ player, modeId, raidBoss }: HudSnapshot, now: number): void {
+    const flying = player.phase === 'airborne' || player.phase === 'stalled';
+    this.hudRadarPanel.hidden = !flying || modeId === 'freeflight';
+    if (this.hudRadarPanel.hidden) {
+      this.hudCompletedTracks.clear();
+      this.hudLockEvent.textContent = '';
+      return;
+    }
+
+    let locked = 0;
+    let launchable = 0;
+    let newlyLocked = false;
+    let lost = false;
+    for (const id of this.hudCompletedTracks) {
+      const slot = player.lockIds.indexOf(id);
+      if (slot < 0 || player.lockProgresses[slot] < 1) {
+        this.hudCompletedTracks.delete(id);
+        lost = true;
+      }
+    }
+    for (let slot = 0; slot < player.lockIds.length; slot++) {
+      if (player.lockProgresses[slot] < 1) continue;
+      locked++;
+      const id = player.lockIds[slot];
+      const jet = this.engine.aircraft.find(other => other.id === id);
+      const turret = raidBoss?.turrets.find(t => t.id === id && t.alive);
+      const range = jet ? Math.hypot(jet.x - player.x, jet.y - player.y, jet.z - player.z)
+        : turret ? Math.hypot(turret.worldX - player.x, turret.worldY + 4 - player.y, turret.worldZ - player.z)
+        : raidBoss?.active && id === 'raid-core' ? Math.hypot(raidBoss.x - player.x, raidBoss.y + 70 - player.y, raidBoss.z - player.z)
+        : Infinity;
+      if (range <= TARGETING.missileRange) launchable++;
+      if (!this.hudCompletedTracks.has(id)) {
+        this.hudCompletedTracks.add(id);
+        newlyLocked = true;
+      }
+    }
+    const count = `${locked}/${TARGETING.maxLocks}`;
+    if (this.hudLockCount.textContent !== count) this.hudLockCount.textContent = count;
+    if (lost || newlyLocked) {
+      this.hudLockEventUntil = now + 1000;
+      this.hudLockEvent.textContent = lost ? 'LOCK LOST' : 'LOCK ACQUIRED';
+      this.hudLockEvent.classList.toggle('lost', lost);
+    } else if (now > this.hudLockEventUntil && this.hudLockEvent.textContent) {
+      this.hudLockEvent.textContent = '';
+    }
+
+    const input = this.engine.input;
+    const cooldown = Math.max(player.missileCooldown, player.missileReloadTimer);
+    const armed = input.salvoArmed && Math.min(launchable, player.missiles) > 1 && cooldown <= 0;
+    const status = player.counterWindowTimer > 0 ? 'COUNTER READY'
+      : player.salvoQueue.length ? 'SALVO IN FLIGHT'
+      : player.missileReloadTimer > 0 ? `RELOAD ${(Math.ceil(player.missileReloadTimer * 10) / 10).toFixed(1)}S`
+      : player.missiles <= 0 ? 'MSL EMPTY'
+      : cooldown > 0 ? `WAIT ${(Math.ceil(cooldown * 10) / 10).toFixed(1)}S`
+      : armed ? 'RELEASE SALVO'
+      : input.missileHeld ? 'ACQUIRING SALVO'
+      : locked > 0 && launchable === 0 ? 'OUT OF RANGE'
+      : 'MSL READY';
+    if (this.hudMissileStatus.textContent !== status) this.hudMissileStatus.textContent = status;
+    this.hudMissileButton.classList.toggle('salvo-armed', armed);
+    this.hudMissileButton.classList.toggle('missile-cooling', cooldown > 0 && player.counterWindowTimer <= 0);
   }
 }

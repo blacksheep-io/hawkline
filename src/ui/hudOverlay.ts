@@ -1,8 +1,9 @@
 import type { CameraMode } from '../camera/cameraController';
 import type { CombatSystem, RaidBossState } from '../combat/combatSystem';
+import { TARGETING, TARGETING_CONE_HALF_RAD } from '../combat/targetingConfig';
 import { CARRIER_ORIGIN } from '../environment/worldStructures';
 import type { InputActions } from '../input/inputManager';
-import { clamp, projectWorldToScreen, radToDeg } from '../math';
+import { clamp, forwardFromYawPitch, projectWorldToScreen, radToDeg } from '../math';
 import type { AircraftEntity } from '../physics/flightPhysics';
 import { getTerrainHeight } from '../terrain/worldTerrain';
 
@@ -15,6 +16,21 @@ export interface HudOverlayContext {
   cameraMode: CameraMode;
   input: InputActions;
   modeId: string;
+}
+
+interface ScreenTarget {
+  id: string;
+  x: number;
+  y: number;
+}
+
+interface TrackMarker extends ScreenTarget {
+  distance: number;
+  health: number;
+  progress: number;
+  priority: boolean;
+  acquiring: boolean;
+  retained: boolean;
 }
 
 /**
@@ -30,6 +46,30 @@ export class HudOverlay {
   private readonly canvas: HTMLCanvasElement;
   private readonly ctx: CanvasRenderingContext2D;
   private readonly radarBgCanvas: HTMLCanvasElement;
+  private readonly visibleTargets: ScreenTarget[] = [];
+  private readonly trackMarkers: TrackMarker[] = [];
+  private readonly trackLabels: ScreenTarget[] = [];
+
+  get targetMarkers(): readonly ScreenTarget[] {
+    return this.visibleTargets;
+  }
+
+  pickTargetAt(x: number, y: number): string | null {
+    let best: string | null = null;
+    let distance = 24 * 24;
+    for (const marker of this.visibleTargets) {
+      const delta = (marker.x - x) ** 2 + (marker.y - y) ** 2;
+      if (delta < distance) {
+        distance = delta;
+        best = marker.id;
+      }
+    }
+    if (distance <= 8 * 8) return best;
+    for (const label of this.trackLabels) {
+      if (Math.abs(label.x - x) <= 33 && y >= label.y && y <= label.y + 24) return label.id;
+    }
+    return best;
+  }
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -73,6 +113,8 @@ export class HudOverlay {
 
   clear(): void {
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.visibleTargets.length = 0;
+    this.trackLabels.length = 0;
   }
 
   draw(hud: HudOverlayContext): void {
@@ -92,6 +134,8 @@ export class HudOverlay {
     const vw = this.canvas.clientWidth || window.innerWidth;
     const vh = this.canvas.clientHeight || window.innerHeight;
     const { player, aircraft, raidBoss, viewProj, cameraMode, input } = hud;
+    this.visibleTargets.length = 0;
+    this.trackLabels.length = 0;
 
     // 1. Cockpit Holographic Frame & Flight Instruments
     if (cameraMode === 'cockpit' && (player.phase === 'airborne' || player.phase === 'stalled')) {
@@ -100,6 +144,24 @@ export class HudOverlay {
 
     // 2. 3D Target Brackets & Lock-On Indicator
     if (player.phase === 'airborne' || player.phase === 'stalled') {
+      if (cameraMode === 'behind' && hud.modeId !== 'freeflight') {
+        const sight = forwardFromYawPitch(player.yaw, player.pitch);
+        sight.x = player.x + sight.x * 500;
+        sight.y = player.y + sight.y * 500;
+        sight.z = player.z + sight.z * 500;
+        const mark = projectWorldToScreen(sight, viewProj, vw, vh);
+        if (mark.visible) {
+          const x = Math.round(mark.x), y = Math.round(mark.y);
+          ctx.fillStyle = '#1c3646';
+          ctx.fillRect(x - 9, y - 1, 6, 3);
+          ctx.fillRect(x + 4, y - 1, 6, 3);
+          ctx.fillRect(x - 1, y + 4, 3, 5);
+          ctx.fillStyle = '#fff0cc';
+          ctx.fillRect(x - 8, y, 4, 1);
+          ctx.fillRect(x + 5, y, 4, 1);
+          ctx.fillRect(x, y + 5, 1, 3);
+        }
+      }
       this.drawTargetMarkers(ctx, vw, vh, player, aircraft, raidBoss, viewProj);
       this.drawOffscreenIndicators(ctx, vw, vh, player, aircraft, raidBoss, viewProj);
       this.drawEvasionRings(ctx, vw, vh, player, viewProj);
@@ -250,84 +312,113 @@ export class HudOverlay {
     raidBoss: RaidBossState | null,
     vp: Float32Array
   ): void {
-    // Draw subtle diamonds on visible hostiles
-    for (const e of aircraft) {
-      if (e.team === player.team || (e.phase !== 'airborne' && e.phase !== 'stalled')) continue;
-      const p = projectWorldToScreen(e, vp, w, h);
-      if (!p.visible || p.depth <= 1) continue;
-      const isTarget = e.id === player.lockedTargetId;
-      const locked = isTarget && player.lockProgress >= 1.0;
-
-      const x = Math.round(p.x);
-      const y = Math.round(p.y);
-      const sz = isTarget ? (locked ? 13 : 16) : 7;
-
-      if (isTarget) {
-        ctx.save();
-        ctx.font = '12px "Flight Deck", monospace';
-        ctx.textAlign = 'center';
-        const stateColor = locked ? '#87e7a4' : '#ffbc74';
-        ctx.strokeStyle = stateColor;
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        for (const sx of [-1, 1]) {
-          for (const sy of [-1, 1]) {
-            ctx.moveTo(x + sx * (sz - 7), y + sy * sz);
-            ctx.lineTo(x + sx * sz, y + sy * sz);
-            ctx.lineTo(x + sx * sz, y + sy * (sz - 7));
-          }
-        }
-        ctx.stroke();
-        // The status label fills during acquisition. The separate cyan bar is the target's hull.
-        const label = locked ? 'LOCK' : 'ACQ';
-        const tagW = 43;
-        const tagY = y - sz - 29;
-        ctx.fillStyle = '#121b30';
-        ctx.fillRect(x - 23, tagY, 46, 18);
-        ctx.fillStyle = stateColor;
-        ctx.fillText(label, x, tagY + 13);
-        if (!locked) ctx.fillRect(x - 21, tagY + 15, Math.round(42 * clamp(player.lockProgress, 0, 1)), 2);
-        ctx.fillStyle = '#111b31';
-        ctx.fillRect(x - 23, y - sz - 9, 46, 7);
-        ctx.fillStyle = '#82cdf6';
-        ctx.fillRect(x - 21, y - sz - 7, Math.round((tagW - 1) * clamp(e.hp / e.spec.maxHp, 0, 1)), 3);
-        const dist = Math.round(Math.hypot(e.x - player.x, e.y - player.y, e.z - player.z));
-        const range = `${dist} M`;
-        const rangeW = Math.ceil(ctx.measureText(range).width) + 10;
-        ctx.fillStyle = '#121b30';
-        ctx.fillRect(Math.round(x - rangeW / 2), y + sz + 2, rangeW, 17);
-        ctx.fillStyle = stateColor;
-        ctx.fillText(range, x, y + sz + 15);
-        ctx.restore();
-      } else {
-        ctx.strokeStyle = 'rgba(255, 78, 62, 0.72)';
-        ctx.lineWidth = 1.5;
-        ctx.strokeRect(x - sz, y - sz, sz * 2, sz * 2);
+    const markers = this.trackMarkers;
+    markers.length = 0;
+    const mark = (
+      id: string, wx: number, wy: number, wz: number, health: number, selectable: boolean
+    ) => {
+      const point = projectWorldToScreen({x: wx, y: wy, z: wz}, vp, w, h);
+      if (!point.visible || point.depth <= 1) return;
+      const x = Math.round(point.x), y = Math.round(point.y);
+      const distance = Math.hypot(wx - player.x, wy - player.y, wz - player.z);
+      if (selectable && distance >= TARGETING.minEngageRange && distance <= TARGETING.acquisitionRange) {
+        this.visibleTargets.push({id, x, y});
       }
-    }
+      const slot = player.lockIds.indexOf(id);
+      const priority = id === player.lockedTargetId;
+      if (slot < 0 && !priority) {
+        ctx.strokeStyle = 'rgba(255, 78, 62, 0.82)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(x - 6.5, y - 6.5, 13, 13);
+        return;
+      }
+      markers.push({
+        id, x, y, distance, health,
+        progress: player.lockProgresses[slot] ?? 0,
+        priority,
+        acquiring: slot >= 0,
+        retained: slot >= 0 && player.lockGraceTimers[slot] < TARGETING.retentionGraceSec - 0.02
+      });
+    };
 
-    // Raid Boss target brackets
+    for (const enemy of aircraft) {
+      if (enemy.team === player.team || (enemy.phase !== 'airborne' && enemy.phase !== 'stalled')) continue;
+      mark(enemy.id, enemy.x, enemy.y, enemy.z, enemy.hp / enemy.spec.maxHp, enemy.jammerTimer <= 0);
+    }
     if (raidBoss && raidBoss.active) {
       for (const t of raidBoss.turrets) {
         if (!t.alive) continue;
-        const p = projectWorldToScreen({ x: t.worldX, y: t.worldY + 4, z: t.worldZ }, vp, w, h);
-        if (!p.visible || p.depth <= 1) continue;
-        const isLocked = player.lockedTargetId === t.id && player.lockProgress >= 1;
-        ctx.strokeStyle = isLocked ? '#ff4040' : '#ffb703';
-        ctx.lineWidth = 2;
-        ctx.strokeRect(p.x - 10, p.y - 10, 20, 20);
+        mark(t.id, t.worldX, t.worldY + 4, t.worldZ, t.hp / t.maxHp, true);
       }
       if (raidBoss.phase === 2) {
-        const p = projectWorldToScreen({ x: raidBoss.x, y: 72, z: raidBoss.z }, vp, w, h);
-        if (p.visible && p.depth > 1) {
-          ctx.strokeStyle = '#38d9ff';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(p.x - 16, p.y - 16, 32, 32);
-          ctx.fillStyle = '#38d9ff';
-          ctx.fillText('CITADEL CORE', p.x - 40, p.y - 22);
-        }
+        mark('raid-core', raidBoss.x, raidBoss.y + 70, raidBoss.z, raidBoss.coreHp / raidBoss.coreMaxHp, true);
       }
     }
+
+    // Place the priority label first, with room for lesser contacts in a tight formation.
+    markers.sort((a, b) => Number(b.priority) - Number(a.priority) || a.distance - b.distance);
+    const labels = this.trackLabels;
+    ctx.save();
+    ctx.font = '11px "Flight Deck", monospace';
+    ctx.textAlign = 'center';
+    for (const marker of markers) {
+      const { x, y, progress, priority, acquiring, retained, distance, health } = marker;
+      const locked = progress >= 1;
+      const inRange = distance <= TARGETING.missileRange;
+      const size = priority ? 15 : 10;
+      const color = !acquiring ? '#ff8a7b' : locked && inRange ? '#a9f8ae' : '#75d7a2';
+      ctx.lineWidth = priority ? 2 : 1;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      const corner = locked ? size : size - 5;
+      ctx.moveTo(x - size, y - size + corner);
+      ctx.lineTo(x - size, y - size);
+      ctx.lineTo(x - size + corner, y - size);
+      ctx.moveTo(x + size - corner, y - size);
+      ctx.lineTo(x + size, y - size);
+      ctx.lineTo(x + size, y - size + corner);
+      ctx.moveTo(x - size, y + size - corner);
+      ctx.lineTo(x - size, y + size);
+      ctx.lineTo(x - size + corner, y + size);
+      ctx.moveTo(x + size - corner, y + size);
+      ctx.lineTo(x + size, y + size);
+      ctx.lineTo(x + size, y + size - corner);
+      ctx.stroke();
+      if (locked) ctx.fillRect(x - 2, y - 2, 4, 4);
+
+      const labelX = Math.round(clamp(x, 36, w - 36));
+      let labelY = Math.round(clamp(y - size - 30, 3, h - 30));
+      while (labelY + 28 < h - 30 && labels.some(other => Math.abs(other.x - labelX) < 69 && Math.abs(other.y - labelY) < 28)) {
+        labelY += 28;
+      }
+      labels.push({ id: marker.id, x: labelX, y: labelY });
+      ctx.strokeStyle = '#547783';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(labelX + 0.5, labelY + 24.5);
+      ctx.lineTo(x + 0.5, y - size);
+      ctx.stroke();
+
+      ctx.fillStyle = '#121b30';
+      ctx.fillRect(labelX - 33, labelY, 66, 25);
+      ctx.fillStyle = color;
+      const label = !acquiring ? 'PRIORITY' : retained ? 'TRACK' : locked ? inRange ? 'LOCK' : 'RANGE' : 'ACQ';
+      ctx.fillText(label, labelX, labelY + 10);
+      ctx.fillStyle = '#fff0cc';
+      ctx.fillText(`${Math.round(distance)} M`, labelX, labelY + 21);
+      ctx.fillStyle = '#273d50';
+      ctx.fillRect(labelX - 31, labelY + 23, 62, 2);
+      ctx.fillStyle = color;
+      ctx.fillRect(labelX - 31, labelY + 23, Math.round(62 * clamp(progress, 0, 1)), 2);
+      if (priority) {
+        ctx.fillStyle = '#111b31';
+        ctx.fillRect(x - 18, y + size + 2, 36, 4);
+        ctx.fillStyle = '#82cdf6';
+        ctx.fillRect(x - 17, y + size + 3, Math.round(34 * clamp(health, 0, 1)), 2);
+      }
+    }
+    ctx.restore();
   }
 
   private drawOffscreenIndicators(
@@ -449,6 +540,13 @@ export class HudOverlay {
     ctx.moveTo(cx, y0);
     ctx.lineTo(cx, y0 + size);
     ctx.stroke();
+    ctx.strokeStyle = 'rgba(117, 215, 162, 0.42)';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, TARGETING.acquisitionRange * scale,
+      -Math.PI / 2 - TARGETING_CONE_HALF_RAD, -Math.PI / 2 + TARGETING_CONE_HALF_RAD);
+    ctx.closePath();
+    ctx.stroke();
 
     const cosY = Math.cos(player.yaw);
     const sinY = Math.sin(player.yaw);
@@ -476,8 +574,15 @@ export class HudOverlay {
       if (j.id === player.id || (j.phase !== 'airborne' && j.phase !== 'stalled')) continue;
       if (j.jammerTimer > 0) continue;
       const [bx, by] = toRadar(j.x, j.z);
-      ctx.fillStyle = j.team === 0 ? '#5aa9ff' : '#ff4d3a';
-      ctx.fillRect(Math.round(bx - 2), Math.round(by - 2), 4, 4);
+      const slot = player.lockIds.indexOf(j.id);
+      const locked = slot >= 0 && player.lockProgresses[slot] >= 1;
+      ctx.fillStyle = j.team === player.team ? '#5aa9ff' : locked ? '#a9f8ae' : '#ff4d3a';
+      const x = Math.round(bx), y = Math.round(by);
+      ctx.fillRect(x - 2, y - 2, 4, 4);
+      if (player.lockedTargetId === j.id) {
+        ctx.strokeStyle = '#a9f8ae';
+        ctx.strokeRect(x - 3.5, y - 3.5, 7, 7);
+      }
     }
 
     // Raid boss marker

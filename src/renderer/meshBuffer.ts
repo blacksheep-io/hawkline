@@ -44,7 +44,8 @@ export class InstancedMeshBatch {
   private dirty = false;
   private readonly gl: WebGL2RenderingContext;
 
-  constructor(gl: WebGL2RenderingContext, data: MeshGeometryData, maxInstances: number) {
+  constructor(gl: WebGL2RenderingContext, readonly source: MeshGeometryData, maxInstances: number) {
+    const data = source;
     this.gl = gl;
     this.maxInstances = maxInstances;
     this.instanceData = new Float32Array(maxInstances * 20);
@@ -94,6 +95,12 @@ export class InstancedMeshBatch {
 
   clear(): void {
     this.instanceCount = 0;
+  }
+
+  restoreInstances(previous: InstancedMeshBatch): void {
+    this.instanceCount = previous.instanceCount;
+    this.instanceData.set(previous.instanceData.subarray(0, this.instanceCount * 20));
+    this.dirty = true;
   }
 
   pushMatrix(mat: Float32Array, r = 0, g = 0, b = 0, tintBlend = 0): void {

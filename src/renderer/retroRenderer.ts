@@ -22,6 +22,7 @@ export type QualityPreset = 'auto' | 'high' | 'low';
 export type WeatherPreset = 0 | 1 | 2; // 0 = Daylight Harbor, 1 = Amber Dusk, 2 = Storm Front
 
 export interface RenderStats {
+  frames: number;
   fps: number;
   cpuFrameMs: number;
   gpuFrameMs: number | null;
@@ -114,6 +115,7 @@ export class RetroRenderer {
   private worldHalfSize = 4800;
 
   private quality: QualityPreset = 'auto';
+  targetFps: 30 | 60 = 60;
   private adaptiveTargetH = 270;
   private rollingFrameMs = 16.0;
   private adaptationTime = 0;
@@ -132,6 +134,7 @@ export class RetroRenderer {
   private currentFps = 60;
 
   readonly stats: RenderStats = {
+    frames: 0,
     fps: 60,
     cpuFrameMs: 0,
     gpuFrameMs: null,
@@ -144,7 +147,8 @@ export class RetroRenderer {
     effectiveScale: 1
   };
 
-  private contextLost = false;
+  private readonly geometries = new Set<MeshBuffer>();
+  private readonly batches = new Set<InstancedMeshBatch>();
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -158,14 +162,6 @@ export class RetroRenderer {
       throw new Error('WebGL 2 is required but unavailable in this browser.');
     }
     this.gl = gl;
-
-    canvas.addEventListener('webglcontextlost', (e) => {
-      e.preventDefault();
-      this.contextLost = true;
-    });
-    canvas.addEventListener('webglcontextrestored', () => {
-      this.contextLost = false;
-    });
 
     this.timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2') as { TIME_ELAPSED_EXT: number } | null;
 
@@ -256,11 +252,15 @@ export class RetroRenderer {
   }
 
   createMesh(data: MeshGeometryData): MeshBuffer {
-    return new MeshBuffer(data);
+    const mesh = new MeshBuffer(data);
+    this.geometries.add(mesh);
+    return mesh;
   }
 
   createInstancedBatch(data: MeshGeometryData, maxInstances: number): InstancedMeshBatch {
-    return new InstancedMeshBatch(this.gl, data, maxInstances);
+    const batch = new InstancedMeshBatch(this.gl, data, maxInstances);
+    this.batches.add(batch);
+    return batch;
   }
 
   setQuality(q: QualityPreset): void {
@@ -304,7 +304,7 @@ export class RetroRenderer {
     carrierPos: Vec3,
     carrierYaw: number
   ): boolean {
-    if (this.contextLost) return false;
+    if (this.gl.isContextLost()) return false;
     this.resize();
     const { gl } = this;
 
@@ -416,6 +416,7 @@ export class RetroRenderer {
         return;
       }
     }
+    this.geometries.add(mesh);
     this.pixelScene.submit(mesh, modelMatrix, hitFlash, shieldAmount);
     this.stats.drawCalls++;
     this.stats.triangles += mesh.triangleCount;
@@ -462,7 +463,7 @@ export class RetroRenderer {
     frameCpuMs: number,
     deltaSec: number
   ): void {
-    if (this.contextLost) return;
+    if (this.gl.isContextLost()) return;
     const { gl } = this;
 
     // 3. Particle & contrail ribbon pass into low-res FBO
@@ -495,6 +496,7 @@ export class RetroRenderer {
 
     this.fpsAccum += deltaSec;
     this.fpsFrames++;
+    this.stats.frames++;
     if (this.fpsAccum >= 0.5) {
       this.currentFps = Math.round(this.fpsFrames / this.fpsAccum);
       this.stats.fps = this.currentFps;
@@ -506,9 +508,10 @@ export class RetroRenderer {
     this.adaptationTime += deltaSec;
     if (this.quality === 'auto' && this.adaptationTime >= 1.5) {
       this.adaptationTime = 0;
-      if (this.rollingFrameMs > 23) {
+      const frameBudget = 1000 / this.targetFps;
+      if (this.rollingFrameMs > frameBudget * 1.35) {
         this.adaptiveTargetH = Math.max(192, this.adaptiveTargetH - 24);
-      } else if (this.rollingFrameMs < 17.5) {
+      } else if (this.rollingFrameMs < frameBudget * 1.05) {
         this.adaptiveTargetH = Math.min(336, this.adaptiveTargetH + 12);
       }
     }
@@ -516,6 +519,11 @@ export class RetroRenderer {
 
   dispose(): void {
     const { gl } = this;
+    for (const mesh of this.geometries) mesh.dispose();
+    for (const batch of this.batches) batch.dispose();
+    this.geometries.clear();
+    this.batches.clear();
+    if (this.pendingTimerQuery) gl.deleteQuery(this.pendingTimerQuery);
     this.skyShader.dispose();
     this.oceanShader.dispose();
     this.pixelScene.dispose();

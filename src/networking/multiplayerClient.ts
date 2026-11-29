@@ -4,9 +4,14 @@ import type { RoomFrame } from './roomProtocol';
 
 function roomEndpoint(): string {
   if (typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return '';
-  const configured = import.meta.env?.VITE_MULTIPLAYER_WS_URL;
-  if (configured) return configured;
-  return import.meta.env?.DEV ? `${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/rooms` : '';
+  const configured = import.meta.env?.VITE_MULTIPLAYER_WS_URL || document.querySelector<HTMLMetaElement>('meta[name="hawkline-rooms"]')?.content;
+  if (!configured && !import.meta.env?.DEV) return '';
+  try {
+    const url = new URL(configured || '/rooms', location.origin);
+    if (url.protocol === 'http:') url.protocol = 'ws:';
+    if (url.protocol === 'https:') url.protocol = 'wss:';
+    return /^wss?:$/.test(url.protocol) ? url.href : '';
+  } catch { return ''; }
 }
 
 export function isMultiplayerConfigured(): boolean { return Boolean(roomEndpoint()); }
@@ -15,6 +20,8 @@ export class MultiplayerClient {
   private socket: WebSocket | null = null;
   private lastSent = 0;
   private lastActions = '';
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  reconnecting = false;
   id = '';
   roomCode = '';
   get connected(): boolean { return Boolean(this.id); }
@@ -29,23 +36,37 @@ export class MultiplayerClient {
       url.searchParams.set('paint', String(profile.liveries[profile.selectedJet] || 0));
       url.searchParams.set('assist', profile.settings.assistMode);
       for (const slot of profile.streakSlots) url.searchParams.append('streak', slot);
-      const ws = this.socket = new WebSocket(url);
-      ws.onmessage = event => {
-        if (this.socket !== ws) return;
-        let msg;
-        try { msg = JSON.parse(event.data); } catch { return; }
-        if (msg.type === 'welcome') {
-          this.id = msg.id;
-          this.roomCode = msg.room;
-        } else if (msg.type === 'snapshot' && this.id) {
-          onFrame(msg as RoomFrame);
-        }
+      let token = '';
+      let attempts = 0;
+      const open = () => {
+        const ws = this.socket = token ? new WebSocket(url, 'resume.' + token) : new WebSocket(url);
+        ws.onmessage = event => {
+          if (this.socket !== ws) return;
+          let msg;
+          try { msg = JSON.parse(event.data); } catch { return; }
+          if (msg.type === 'welcome') {
+            this.id = msg.id;
+            this.roomCode = msg.room;
+            token = msg.token;
+            attempts = 0;
+            this.lastActions = '';
+            this.reconnecting = false;
+          } else if (msg.type === 'snapshot' && this.id) {
+            onFrame(msg as RoomFrame);
+          }
+        };
+        ws.onclose = event => {
+          if (this.socket !== ws) return;
+          if (token && event.code !== 1008 && attempts < 4) {
+            this.reconnecting = true;
+            this.retryTimer = setTimeout(open, [250, 600, 1200, 2400][attempts++]);
+            return;
+          }
+          this.disconnect();
+          onLost();
+        };
       };
-      ws.onclose = () => {
-        if (this.socket !== ws) return;
-        this.disconnect();
-        onLost();
-      };
+      open();
     } catch { onLost(); }
   }
 
@@ -57,6 +78,8 @@ export class MultiplayerClient {
       type: 'input', steerX: paused ? 0 : Math.round(p.steerX * 100) / 100,
       steerY: paused ? 0 : Math.round(p.steerY * 100) / 100,
       boost: !paused && p.boost, fireCannon: !paused && p.fireCannon, fireMissile: !paused && p.fireMissile,
+      multi: !paused && p.fireMissile && p.fireMultiMissile === true,
+      priority: paused ? null : input.selectTargetId,
       snapRoll: !paused && p.snapRoll, eject: !paused && p.eject, cycle: !paused && input.cycleTargetPressed,
       slot: paused ? -1 : input.streak1Pressed ? 0 : input.streak2Pressed ? 1 : -1
     };
@@ -69,11 +92,13 @@ export class MultiplayerClient {
   }
 
   disconnect(): void {
+    clearTimeout(this.retryTimer);
+    this.reconnecting = false;
     const ws = this.socket;
     this.socket = null;
     this.id = '';
     this.roomCode = '';
     this.lastActions = '';
-    if (ws) { ws.onclose = null; ws.onmessage = null; ws.close(); }
+    if (ws) { ws.onclose = null; ws.onmessage = null; ws.close(1000, 'Left room'); }
   }
 }

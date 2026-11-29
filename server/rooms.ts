@@ -1,11 +1,12 @@
 import type { Server } from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AIRCRAFT_SPECS } from '../src/aircraft/aircraftConfig';
 import { computeAiPilotInput } from '../src/ai/aiPilot';
 import { CombatSystem, STREAK_CATALOG, type StreakId } from '../src/combat/combatSystem';
 import { buildWorldLayout } from '../src/environment/worldStructures';
-import { sampleAircraft, type RoomFrame } from '../src/networking/roomProtocol';
-import { createAircraftEntity, placeAircraftForSpawn, stepAircraftPhysics, type AircraftEntity, type PilotInput } from '../src/physics/flightPhysics';
+import { sampleAircraft, sampleRadar, type RoomFrame } from '../src/networking/roomProtocol';
+import { createAircraftEntity, placeAircraftForSpawn, stepAircraftPhysics, type PilotInput } from '../src/physics/flightPhysics';
 
 const neutral = (): PilotInput => ({
   steerX: 0, steerY: 0, boost: false, snapRoll: false, fireCannon: false, fireMissile: false, eject: false
@@ -30,6 +31,7 @@ function newPilot(slot: number, options?: URLSearchParams) {
 
 interface Seat {
   socket: WebSocket;
+  token: string;
   input: PilotInput;
   cannonPressed: boolean;
   slots: [StreakId, StreakId];
@@ -39,6 +41,7 @@ interface Seat {
 
 class Room {
   readonly seats = new Map<number, Seat>();
+  readonly reservations = new Map<string, { slot: number; until: number }>();
   readonly jets = Array.from({ length: 16 }, (_, slot) => newPilot(slot));
   readonly combat = new CombatSystem();
   readonly score: [number, number] = [0, 0];
@@ -62,9 +65,9 @@ class Room {
       if (seat) {
         this.combat.updateTargetLock(jet, this.jets, null, dt);
         if (input.fireCannon || seat.cannonPressed) this.combat.fireCannon(jet);
-        if (input.fireMissile) this.combat.fireMissile(jet, jet.lockProgress >= 0.7 ? jet.lockedTargetId : null);
+        if (seat.input.fireMissile) this.combat.fireMissileSalvo(jet, seat.input.fireMultiMissile === true);
         seat.cannonPressed = false;
-        seat.input.fireMissile = seat.input.snapRoll = seat.input.eject = false;
+        seat.input.fireMissile = seat.input.fireMultiMissile = seat.input.snapRoll = seat.input.eject = false;
       }
     }
     this.combat.step(this.jets, null, this.score, dt);
@@ -76,7 +79,7 @@ class Room {
       type: 'snapshot', players: this.jets.map(sampleAircraft), score: this.score,
       timeRemaining: this.remaining, complete: this.complete, feed: this.combat.killFeed,
       bullets: this.combat.bullets.filter(b => b.active).map(({x,y,z,vx,vy,vz,team}) => ({x,y,z,vx,vy,vz,team})),
-      missiles: this.combat.missiles.filter(m => m.active).map(({x,y,z,yaw,pitch}) => ({x,y,z,yaw,pitch})),
+      missiles: this.combat.missiles.filter(m => m.active).map(({id,ownerId,targetId,x,y,z,yaw,pitch}) => ({id,ownerId,targetId,x,y,z,yaw,pitch})),
       particles: this.combat.particles.filter(p => p.active).slice(0, 110).map(
         ({x,y,z,size,r,g,b,a,life,maxLife}) => ({x,y,z,size,r,g,b,a: a * life / maxLife})
       )
@@ -92,27 +95,50 @@ export function attachRooms(http: Server, standalone = false): void {
     perMessageDeflate: { threshold: 1024, serverNoContextTakeover: true }
   });
   http.on('upgrade', (request, socket, head) => {
-    const url = new URL(request.url || '/', 'http://localhost');
-    if (url.pathname !== '/rooms' && !(standalone && url.pathname === '/')) return;
+    let url: URL;
+    try { url = new URL(request.url || '/', 'http://localhost'); }
+    catch { socket.destroy(); return; }
+    if (url.pathname !== '/rooms' && !(standalone && url.pathname === '/')) {
+      if (standalone) socket.destroy();
+      return;
+    }
     sockets.handleUpgrade(request, socket, head, ws => {
       const name = cleanName(url.searchParams.get('room'), 'PUBLIC');
-      const room = rooms.get(name) ?? new Room();
-      const slot = room.jets.findIndex((_, i) => !room.seats.has(i));
-      if (slot < 0 || room.complete) { ws.close(1008, 'Room unavailable'); return; }
+      const existing = rooms.get(name);
+      const resumeKey = ws.protocol.startsWith('resume.') ? ws.protocol.slice(7) : '';
+      const held = existing?.reservations.get(resumeKey);
+      // A changing network can deliver the new handshake before TCP reports the
+      // old link dead. The active ticket proves ownership in either order.
+      const active = resumeKey && existing ? [...existing.seats].find(([, seat]) => seat.token === resumeKey) : undefined;
+      if (resumeKey && !active && (!held || held.until <= Date.now())) { ws.close(1008, 'Seat expired'); return; }
+      if (!existing && rooms.size >= 32) { ws.close(1013, 'Flight deck full'); return; }
+      const room = existing ?? new Room();
+      const reserved = new Set(Array.from(room.reservations.values(), r => r.slot));
+      const slot = active?.[0] ?? held?.slot ?? room.jets.findIndex((_, i) => !room.seats.has(i) && !reserved.has(i));
+      if (slot < 0 || (room.complete && !resumeKey)) { ws.close(1008, 'Room unavailable'); return; }
+      room.reservations.delete(resumeKey);
       rooms.set(name, room);
       const urlSlots = url.searchParams.getAll('streak');
       const validStreak = (i: number, fallback: StreakId) => Object.hasOwn(STREAK_CATALOG, urlSlots[i]) ? urlSlots[i] as StreakId : fallback;
       const assist = url.searchParams.get('assist');
       const seat: Seat = {
-        socket: ws, input: neutral(), cannonPressed: false, receivedAt: Date.now(),
+        socket: ws, token: randomUUID(), input: neutral(), cannonPressed: false, receivedAt: Date.now(),
         slots: [validStreak(0, 'shield'), validStreak(1, 'drone')],
         assist: assist === 'easy' || assist === 'expert' ? assist : 'auto'
       };
       room.seats.set(slot, seat);
-      const jet: AircraftEntity = room.jets[slot] = newPilot(slot, url.searchParams);
-      ws.send(JSON.stringify({ type: 'welcome', id: jet.id, room: name }));
+      active?.[1].socket.close(1008, 'Pilot reconnected');
+      const jet = resumeKey ? room.jets[slot] : (room.jets[slot] = newPilot(slot, url.searchParams));
+      jet.isBot = false;
+      jet.isPlayer = true;
+      ws.send(JSON.stringify({ type: 'welcome', id: jet.id, room: name, token: seat.token }));
       ws.on('error', () => ws.terminate());
-      ws.on('message', data => {
+      let windowStart = Date.now(), count = 0;
+      ws.on('message', (data, binary) => {
+        if (room.seats.get(slot) !== seat) return;
+        if (binary) { ws.close(1003, 'Text inputs required'); return; }
+        if (Date.now() - windowStart >= 1000) { windowStart = Date.now(); count = 0; }
+        if (++count > 160) { ws.close(1008, 'Input rate exceeded'); return; }
         try {
           const msg = JSON.parse(data.toString());
           if (msg.type !== 'input' || room.complete) return;
@@ -121,19 +147,31 @@ export function attachRooms(http: Server, standalone = false): void {
           seat.input = {
             steerX: axis(msg.steerX), steerY: axis(msg.steerY), boost: msg.boost === true,
             snapRoll: seat.input.snapRoll || msg.snapRoll === true, eject: seat.input.eject || msg.eject === true,
-            fireCannon: msg.fireCannon === true, fireMissile: seat.input.fireMissile || msg.fireMissile === true
+            fireCannon: msg.fireCannon === true,
+            fireMissile: seat.input.fireMissile || msg.fireMissile === true,
+            fireMultiMissile: seat.input.fireMultiMissile || (msg.fireMissile === true && msg.multi === true)
           };
           if (msg.cycle === true) room.combat.cycleTarget(jet, room.jets, null);
+          if (typeof msg.priority === 'string' && /^flight-(?:[0-9]|1[0-5])$/.test(msg.priority)) {
+            room.combat.pinTarget(jet, msg.priority);
+          }
           if (msg.slot === 0 || msg.slot === 1) {
             const idx = msg.slot as 0 | 1;
             room.combat.activateStreak(jet, idx, seat.slots[idx]);
           }
         } catch { /* Ignore incomplete input. */ }
       });
-      ws.on('close', () => {
+      ws.on('close', code => {
+        if (room.seats.get(slot) !== seat) return;
         room.seats.delete(slot);
-        room.jets[slot] = newPilot(slot);
-        if (!room.seats.size) rooms.delete(name);
+        if (code === 1006 || code === 1001) {
+          jet.isBot = true;
+          jet.isPlayer = false;
+          room.reservations.set(seat.token, {slot, until: Date.now() + 12_000});
+        } else {
+          room.jets[slot] = newPilot(slot);
+        }
+        if (!room.seats.size && !room.reservations.size) rooms.delete(name);
       });
     });
   });
@@ -148,12 +186,25 @@ export function attachRooms(http: Server, standalone = false): void {
     while (elapsed >= 1 / 60) {
       elapsed -= 1 / 60;
       tick++;
-      for (const room of rooms.values()) {
+      for (const [name, room] of rooms) {
+        for (const [key, reservation] of room.reservations) {
+          if (reservation.until <= Date.now()) {
+            room.reservations.delete(key);
+            room.jets[reservation.slot] = newPilot(reservation.slot);
+          }
+        }
+        if (!room.seats.size) {
+          if (!room.reservations.size) rooms.delete(name);
+          continue;
+        }
         if (!room.complete) room.step(1 / 60);
         if (tick % 4 !== 0) continue;
-        const message = JSON.stringify(room.frame(), (_, v) => typeof v === 'number' ? Math.round(v * 100) / 100 : v);
-        for (const {socket} of room.seats.values()) {
-          if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount < 128_000) socket.send(message);
+        const round = (_: string, value: unknown) => typeof value === 'number' ? Math.round(value * 100) / 100 : value;
+        const shared = JSON.stringify(room.frame(), round).slice(0, -1);
+        for (const [slot, {socket}] of room.seats) {
+          if (socket.readyState === WebSocket.OPEN && socket.bufferedAmount < 128_000) {
+            socket.send(shared + ',"radar":' + JSON.stringify(sampleRadar(room.jets[slot]), round) + '}');
+          }
         }
       }
     }
