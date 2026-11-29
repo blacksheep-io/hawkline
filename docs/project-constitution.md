@@ -16,7 +16,7 @@
    - All matrices are 4×4 column-major `Float32Array` compatible directly with `gl.uniformMatrix4fv`.
 3. **Deterministic Decoupled Simulation:** Fixed timestep `FIXED_DT = 1 / 60` s (`16.667 ms`) with frame accumulator and render interpolation (`alpha`), cleanly separated from WebGL 2 rendering so offline bots and optional authoritative multiplayer share identical physics rules.
 4. **Dual Distribution Targets:**
-   - **Hosted Edition (`npm run build`):** Modular Vite ES build + PWA service worker + optional Supabase persistence + optional authoritative WebSocket room server.
+   - **Hosted Edition (`npm run build`):** Modular Vite ES build, PWA service worker, optional published standings from Supabase and an optional authoritative WebSocket room server. Pilot progression is stored locally.
    - **Offline Academic Edition (`npm run build:offline`):** Self-contained single HTML file (`dist-offline/hawkline-offline.html`) bundled as classic IIFE JS + inline CSS so it runs directly via `file://` with zero network dependencies.
    - **Local multiplayer.** With `npm run dev`, two browsers can open Multiplayer and join the same room. An empty room code joins PUBLIC. The server runs both flight physics and combat at 60 ticks per second and fills empty seats with AI pilots. For a hosted build, set `VITE_MULTIPLAYER_WS_URL` before building and run the room service with `npm run server`.
 5. **Backward-Compatible Validated Persistence:** Preserves `localStorage.hawk` save progress through strict schema validation and non-destructive v1 → v2 migration.

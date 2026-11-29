@@ -1,0 +1,19 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Hawkline offline demo (Edge)",
+      "type": "msedge",
+      "request": "launch",
+      "file": "${workspaceFolder}/dist-offline/hawkline-offline.html",
+      "webRoot": "${workspaceFolder}"
+    },
+    {
+      "name": "Hawkline offline demo (Chrome)",
+      "type": "chrome",
+      "request": "launch",
+      "file": "${workspaceFolder}/dist-offline/hawkline-offline.html",
+      "webRoot": "${workspaceFolder}"
+    }
+  ]
+}

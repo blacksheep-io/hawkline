@@ -151,7 +151,6 @@ try {
     return player.pinnedTargetId && player.pinnedTargetId !== id;
   }, raidBefore.player.lockedTargetId);
   const priority = (await snapshot(page)).player.pinnedTargetId;
-  await page.screenshot({ path: path.join(evidence, 'offline-four-locks.png') });
   await page.evaluate(() => {
     const seen = new Set();
     window.raidShots = [];
@@ -167,7 +166,14 @@ try {
     requestAnimationFrame(record);
   });
   await page.mouse.up({ button: 'right' });
-  await page.waitForFunction(() => window.raidShots.length === 4);
+  try {
+    await page.waitForFunction(() => window.raidShots.length === 4, undefined, { timeout: 6000 });
+  } catch (error) {
+    console.error('Raid release state', await page.evaluate(() => ({
+      raidShots: window.raidShots, state: window.__HAWKLINE_DEBUG__()
+    })));
+    throw error;
+  }
   const shots = await page.evaluate(() => window.raidShots);
   assert.equal(shots[0].id, priority, 'The manually selected contact should launch first.');
   assert.deepEqual(shots.map(shot => shot.id).sort(), raidBefore.player.locks.map(lock => lock.targetId).sort());
